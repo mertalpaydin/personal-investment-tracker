@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from portfolio_tracker.api import deps
 from portfolio_tracker.api.deps import get_db, get_writable_db
-from portfolio_tracker.core import classify, peers, performance, universe, watchlist
+from portfolio_tracker.core import beta, classify, peers, performance, universe, watchlist
 from portfolio_tracker.core.peers import DEFAULT_RISK_LEVEL
 from portfolio_tracker.db.connection import transaction
 from portfolio_tracker.ingest.providers.base import ProviderUnavailable
@@ -233,6 +233,10 @@ def index(
     """Watched instruments, each with how it has actually done."""
     entries = watchlist.listing(conn, include_universe=include_universe)
     fundamentals = peers.load_fundamentals(conn)
+    if include_metrics:
+        betas_by_id, betas_prev_by_id = beta.all_instrument_betas_with_prev(conn)
+    else:
+        betas_by_id, betas_prev_by_id = {}, {}
     out: list[dict[str, Any]] = []
     for entry in entries:
         row = conn.execute(
@@ -256,7 +260,7 @@ def index(
                 "fetched_at": fund.get("fetched_at"),
             }
         if include_metrics and row is not None and entry.prices:
-            body["performance"] = _metrics_json(
+            perf_json = _metrics_json(
                 performance.metrics(
                     conn,
                     int(row["id"]),
@@ -264,6 +268,26 @@ def index(
                     currency=row["currency"],
                 )
             )
+            b_est = betas_by_id.get(int(row["id"]))
+            p_est = betas_prev_by_id.get(int(row["id"]))
+            perf_json["beta_1y"] = (
+                round(b_est.beta, 4) if b_est and b_est.beta is not None else None
+            )
+            perf_json["alpha_1y"] = (
+                round(b_est.alpha, 4) if b_est and b_est.alpha is not None else None
+            )
+            perf_json["beta_r2"] = round(b_est.r2, 4) if b_est and b_est.r2 is not None else None
+            perf_json["beta_obs"] = b_est.obs if b_est else 0
+            perf_json["beta_1y_prev"] = (
+                round(p_est.beta, 4) if p_est and p_est.beta is not None else None
+            )
+            perf_json["alpha_1y_prev"] = (
+                round(p_est.alpha, 4) if p_est and p_est.alpha is not None else None
+            )
+            perf_json["beta_r2_prev"] = (
+                round(p_est.r2, 4) if p_est and p_est.r2 is not None else None
+            )
+            body["performance"] = perf_json
         out.append(body)
     return {
         "watchlist": out,
@@ -489,11 +513,26 @@ def peer_leaderboard(
         top=top,
         include_owned=include_owned,
     )
+    betas_by_id = beta.all_instrument_betas(conn)
+    id_by_key = {
+        str(r["import_key"]): int(r["id"])
+        for r in conn.execute("SELECT id, import_key FROM instrument").fetchall()
+    }
+    candidates = []
+    for c in items:
+        d = _candidate_json(c)
+        iid = id_by_key.get(c.import_key)
+        b_est = betas_by_id.get(iid) if iid is not None else None
+        d["beta_1y"] = round(b_est.beta, 4) if b_est and b_est.beta is not None else None
+        d["alpha_1y"] = round(b_est.alpha, 4) if b_est and b_est.alpha is not None else None
+        d["beta_r2"] = round(b_est.r2, 4) if b_est and b_est.r2 is not None else None
+        d["beta_obs"] = b_est.obs if b_est else 0
+        candidates.append(d)
     return {
         "risk_level": risk_level,
         "risk_bucket": risk_bucket,
         "count": len(items),
-        "candidates": [_candidate_json(c) for c in items],
+        "candidates": candidates,
         "note": (
             "Ranked by risk-adjusted return (Sharpe ratio and 3Y/1Y returns). "
             "Tickers with at least 1 year of history are fully included."
@@ -598,6 +637,7 @@ def stock_fundamentals_list(
     ]
     last_synced_row = conn.execute("SELECT max(fetched_at) FROM stock_fundamental").fetchone()
     last_synced = str(last_synced_row[0]) if last_synced_row and last_synced_row[0] else None
+    betas_by_id = beta.all_instrument_betas(conn)
     return {
         "count": len(items),
         "sectors": sectors,
@@ -657,6 +697,27 @@ def stock_fundamentals_list(
                 "years_reported": item.years_reported,
                 "vol_1y": _num(item.vol_1y),
                 "max_dd_3y": _num(item.max_dd_3y),
+                "beta_1y": (
+                    round(betas_by_id[item.instrument_id].beta, 4)
+                    if item.instrument_id in betas_by_id
+                    and betas_by_id[item.instrument_id].beta is not None
+                    else None
+                ),
+                "alpha_1y": (
+                    round(betas_by_id[item.instrument_id].alpha, 4)
+                    if item.instrument_id in betas_by_id
+                    and betas_by_id[item.instrument_id].alpha is not None
+                    else None
+                ),
+                "beta_r2": (
+                    round(betas_by_id[item.instrument_id].r2, 4)
+                    if item.instrument_id in betas_by_id
+                    and betas_by_id[item.instrument_id].r2 is not None
+                    else None
+                ),
+                "beta_obs": (
+                    betas_by_id[item.instrument_id].obs if item.instrument_id in betas_by_id else 0
+                ),
                 "value_score": item.value_score,
                 "value_badge": item.value_badge,
                 "value_narrative": item.value_narrative,

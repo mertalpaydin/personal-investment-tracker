@@ -25,7 +25,6 @@ import {
 const NAV = [
   { href: "#/", pattern: "/", label: "Overview" },
   { href: "#/holdings", pattern: "/holdings", label: "Holdings" },
-  { href: "#/rebalance", pattern: "/rebalance", label: "Rebalance" },
   { href: "#/trades", pattern: "/trades", label: "Trades" },
   { href: "#/plan", pattern: "/plan", label: "Plan" },
   { href: "#/tax", pattern: "/tax", label: "Tax" },
@@ -39,7 +38,6 @@ const VIEWS = {
   "/": () => import("./views/overview.js?v=8"),
   "/holdings": () => import("./views/holdings.js?v=8"),
   "/holdings/:key": () => import("./views/holding.js?v=10"),
-  "/rebalance": () => import("./views/rebalance.js?v=8"),
   "/trades": () => import("./views/trades.js?v=8"),
   "/plan": () => import("./views/plan.js?v=8"),
   "/tax": () => import("./views/tax.js?v=8"),

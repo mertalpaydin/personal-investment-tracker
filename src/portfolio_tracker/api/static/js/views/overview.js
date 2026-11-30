@@ -19,7 +19,7 @@
  * the second reads as though it had barely moved.
  */
 
-import { el, card, row, heading } from "../dom.js";
+import { el, card, row, heading, r2Badge } from "../dom.js";
 import { get, all, isError } from "../api.js";
 import * as f from "../fmt.js";
 import { timeChart, toTs, palette } from "../charts.js";
@@ -208,6 +208,51 @@ function headline(o, p) {
         "Money put in",
         "Deposits less withdrawals, since you started. Dividends are not counted — those are a return, not something you paid in.",
         f.eur(p.net_contributions_eur, { compact: true }),
+      ),
+    );
+  }
+
+  if (o.beta) {
+    const bm = o.beta.benchmark || "MSCI ACWI";
+    const hAll = o.beta.historical?.all || {};
+    const hEq = o.beta.historical?.equity_gold || {};
+    const eAll = o.beta.expected?.all || {};
+    const eEq = o.beta.expected?.equity_gold || {};
+
+    const betaCard = (label, hint, allObj, eqObj) => {
+      const node = hintCard(label, hint, f.beta(allObj.beta), {
+        title: `12M weekly beta & annualised Jensen's alpha (vs ${bm}, 2.5% risk-free)`,
+      });
+      const sub = el(
+        "div.sub2.stack",
+        el(
+          "span",
+          { text: `All: α ${f.pct(allObj.alpha, { sign: true })} ` },
+          r2Badge(allObj.r2, allObj.obs),
+        ),
+        el(
+          "span",
+          { text: `Eq+Gold: β ${f.beta(eqObj.beta)} · α ${f.pct(eqObj.alpha, { sign: true })} ` },
+          r2Badge(eqObj.r2, eqObj.obs),
+        ),
+      );
+      node.querySelector(".sub2")?.remove();
+      node.append(sub);
+      return node;
+    };
+
+    cards.append(
+      betaCard(
+        "Historical Beta (12M)",
+        `Realized 12M weekly beta of your portfolio vs ${bm}. All includes cash & overnight; Eq+Gold excludes them.`,
+        hAll,
+        hEq,
+      ),
+      betaCard(
+        "Expected Beta (12M)",
+        `What your 12M beta would have been if you held your current holdings over the last 12M vs ${bm}.`,
+        eAll,
+        eEq,
       ),
     );
   }

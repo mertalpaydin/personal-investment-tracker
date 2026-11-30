@@ -14,13 +14,14 @@
  * on, and a search box that breaks silently is worse than a field you type.
  */
 
-import { el, card, row, heading } from "../dom.js";
+import { el, card, row, heading, r2Badge } from "../dom.js";
 import { get, post, del, patch, all, isError } from "../api.js";
 import * as f from "../fmt.js";
 import { timeChart, toTs, palette, indexTo100 } from "../charts.js";
 import * as router from "../router.js";
 import { explainPanel } from "../narrative.js";
 import { sortableTable } from "../tables.js";
+import { betaAlphaChart } from "../betaAlphaChart.js";
 
 /* Plain English for the category codes. The code is what the engine matches
    on; nobody should have to type EQ_GLOBAL_BROAD to be understood. */
@@ -65,6 +66,7 @@ export async function render() {
     positions: get("/api/positions"),
     // Everything the tool can price, with metrics for performance comparisons
     everything: get("/api/watchlist", { all: true, metrics: true }),
+    over: get("/api/overview", { range: "1Y" }),
   });
 
   const view = el(
@@ -80,10 +82,18 @@ export async function render() {
   const entries = isError(data.watchlist) ? [] : data.watchlist.watchlist || [];
   const everything = isError(data.everything) ? [] : data.everything.watchlist || [];
   const holdings = isError(data.positions) ? [] : data.positions.positions || [];
+  const over = isError(data.over) ? null : data.over;
+
+  const betaAlphaSlot = el("div");
+  const refreshBetaAlpha = () => {
+    betaAlphaSlot.replaceChildren(watchlistBetaAlphaSection(entries, everything, over));
+  };
 
   if (holdings.length || everything.length) {
-    view.append(comparisonChart(everything, holdings));
+    view.append(comparisonChart(everything, holdings, refreshBetaAlpha));
   }
+  refreshBetaAlpha();
+  view.append(betaAlphaSlot);
   view.append(
     watchedEtfSection(
       entries.filter((e) => e.asset_class !== "STOCK"),
@@ -410,6 +420,30 @@ export function watchedEtfSection(etfs, basis) {
     volatilityCol,
     worstFallCol,
     {
+      label: "Beta (12M)",
+      tooltip: "12-month weekly EUR beta vs MSCI ACWI",
+      key: (e) => f.num(e.performance?.beta_1y),
+      type: "num",
+      render: (e) => ({ text: f.beta(e.performance?.beta_1y), cls: "num" }),
+    },
+    {
+      label: "Alpha (12M)",
+      tooltip: "12-month annualised Jensen's alpha vs MSCI ACWI (2.5% risk-free hurdle)",
+      key: (e) => f.num(e.performance?.alpha_1y),
+      type: "pct",
+      render: (e) => ({
+        text: f.has(e.performance?.alpha_1y) ? f.pct(e.performance.alpha_1y, { sign: true }) : "—",
+        cls: f.tone(e.performance?.alpha_1y),
+      }),
+    },
+    {
+      label: "R²",
+      tooltip: "Variance explained by the market benchmark (green ≥50%, amber 20–49%, grey <20%)",
+      key: (e) => f.num(e.performance?.beta_r2),
+      type: "pct",
+      render: (e) => ({ node: r2Badge(e.performance?.beta_r2, e.performance?.beta_obs) }),
+    },
+    {
       label: "Fee",
       key: (e) => e.ter_bps ?? -1,
       type: "num",
@@ -584,6 +618,7 @@ function removeButton(entry) {
  * clicked in the tables below.
  */
 const compared = new Set();
+const hiddenBetaAlphaKeys = new Set();
 let redrawComparison = () => {};
 
 export function addToComparison(key) {
@@ -613,6 +648,8 @@ function catalogueSection(everything) {
   let maxRisk = null;
   let maxVolPct = null;
   let minSharpe = null;
+  let maxBeta = null;
+  let minAlphaPct = null;
 
   const columns = [
     {
@@ -633,13 +670,49 @@ function catalogueSection(everything) {
       label: "Name",
       key: "name",
       type: "str",
-      render: (e) => ({ text: e.name, cls: "name muted" }),
+      render: (e) => ({
+        node: el("span.muted", {
+          text: e.name,
+          title: e.name,
+          style: "display: inline-block; max-width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;",
+        }),
+      }),
     },
     {
       label: "Category",
       key: (e) => BUCKET_LABEL[e.risk_bucket] || e.risk_bucket || "Uncategorised",
       type: "str",
-      render: (e) => ({ text: BUCKET_LABEL[e.risk_bucket] || e.risk_bucket || "—" }),
+      render: (e) => ({
+        node: el("span", {
+          text: BUCKET_LABEL[e.risk_bucket] || e.risk_bucket || "—",
+          title: BUCKET_LABEL[e.risk_bucket] || e.risk_bucket || "",
+          style: "display: inline-block; max-width: 105px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;",
+        }),
+      }),
+    },
+    {
+      label: "Beta\n(12M)",
+      tooltip: "12-month weekly EUR beta vs MSCI ACWI",
+      key: (c) => f.num(c.beta_1y),
+      type: "num",
+      render: (c) => ({ text: f.beta(c.beta_1y), cls: "num" }),
+    },
+    {
+      label: "Alpha\n(12M)",
+      tooltip: "12-month annualised Jensen's alpha vs MSCI ACWI (2.5% risk-free hurdle)",
+      key: (c) => f.num(c.alpha_1y),
+      type: "pct",
+      render: (c) => ({
+        text: f.has(c.alpha_1y) ? f.pct(c.alpha_1y, { sign: true }) : "—",
+        cls: f.tone(c.alpha_1y),
+      }),
+    },
+    {
+      label: "R²",
+      tooltip: "Variance explained by the market benchmark (green ≥50%, amber 20–49%, grey <20%)",
+      key: (c) => f.num(c.beta_r2),
+      type: "pct",
+      render: (c) => ({ node: r2Badge(c.beta_r2, c.beta_obs) }),
     },
     {
       label: "Fee",
@@ -680,7 +753,7 @@ function catalogueSection(everything) {
       }),
     },
     {
-      label: "Volatility",
+      label: "Vol",
       tooltip: "Annualized standard deviation of returns (1-year or 3-year)",
       key: (e) => f.num(e.performance?.vol_1y ?? e.performance?.vol_3y),
       type: "pct",
@@ -703,47 +776,39 @@ function catalogueSection(everything) {
       },
     },
     {
-      label: "Prices",
-      key: (e) => e.prices || 0,
+      label: "Beta\n(12M)",
+      tooltip: "12-month weekly EUR beta vs MSCI ACWI",
+      key: (e) => f.num(e.performance?.beta_1y),
       type: "num",
-      render: (e) => ({ text: e.prices ? `${e.prices} obs` : "none yet" }),
+      render: (e) => ({ text: f.beta(e.performance?.beta_1y), cls: "num" }),
+    },
+    {
+      label: "Alpha\n(12M)",
+      tooltip: "12-month annualised Jensen's alpha vs MSCI ACWI (2.5% risk-free hurdle)",
+      key: (e) => f.num(e.performance?.alpha_1y),
+      type: "pct",
+      render: (e) => ({
+        text: f.has(e.performance?.alpha_1y) ? f.pct(e.performance.alpha_1y, { sign: true }) : "—",
+        cls: f.tone(e.performance?.alpha_1y),
+      }),
+    },
+    {
+      label: "R²",
+      tooltip: "Variance explained by the market benchmark (green ≥50%, amber 20–49%, grey <20%)",
+      key: (e) => f.num(e.performance?.beta_r2),
+      type: "pct",
+      render: (e) => ({ node: r2Badge(e.performance?.beta_r2, e.performance?.beta_obs) }),
     },
     {
       label: "",
       sortable: false,
       render: (e) => ({
-        node: el(
-          "span",
-          { style: "display: inline-flex; gap: 0.35rem;" },
-          el("button.small", {
-            type: "button",
-            text: "Chart",
-            title: `Add ${e.instrument} to the comparison chart above.`,
-            onclick: () => addToComparison(e.instrument),
-          }),
-          el("button.small", {
-            type: "button",
-            text: "Watch",
-            title: `Move ${e.instrument} to your active watchlist.`,
-            onclick: async () => {
-              try {
-                await post("/api/watchlist", {
-                  import_key: e.instrument,
-                  name: e.name,
-                  currency: e.currency,
-                  price_symbol: e.price_symbol,
-                  asset_class: e.asset_class,
-                  ter_bps: e.ter_bps,
-                  risk_bucket: e.risk_bucket,
-                  risk_level: e.risk_level,
-                });
-                router.refresh();
-              } catch (err) {
-                window.alert(err.message);
-              }
-            },
-          }),
-        ),
+        node: el("button.small", {
+          type: "button",
+          text: "Chart",
+          title: `Add ${e.instrument} to the comparison chart above.`,
+          onclick: () => addToComparison(e.instrument),
+        }),
       }),
     },
   ];
@@ -771,6 +836,18 @@ function catalogueSection(everything) {
       if (minSharpe !== null) {
         const s = e.performance?.sharpe_3y ?? e.performance?.sharpe_1y;
         if (s === null || s === undefined || Number(s) < minSharpe) {
+          return false;
+        }
+      }
+      if (maxBeta !== null) {
+        const b = e.performance?.beta_1y;
+        if (b === null || b === undefined || Number(b) > maxBeta) {
+          return false;
+        }
+      }
+      if (minAlphaPct !== null) {
+        const a = e.performance?.alpha_1y;
+        if (a === null || a === undefined || Number(a) < minAlphaPct / 100) {
           return false;
         }
       }
@@ -887,6 +964,46 @@ function catalogueSection(everything) {
     renderFilteredTable();
   });
 
+  const catBetaBadge = el("span.slider-filter-badge", { text: "Any Beta" });
+  const catBetaSlider = el("input.slider-range-input", {
+    type: "range",
+    min: "0.2",
+    max: "2.5",
+    step: "0.1",
+    value: "2.5",
+  });
+  catBetaSlider.addEventListener("input", (ev) => {
+    const val = Number(ev.target.value);
+    if (val >= 2.5) {
+      maxBeta = null;
+      catBetaBadge.textContent = "Any Beta";
+    } else {
+      maxBeta = val;
+      catBetaBadge.textContent = `≤ ${val.toFixed(1)}`;
+    }
+    renderFilteredTable();
+  });
+
+  const catAlphaBadge = el("span.slider-filter-badge", { text: "Any Alpha" });
+  const catAlphaSlider = el("input.slider-range-input", {
+    type: "range",
+    min: "-20",
+    max: "30",
+    step: "5",
+    value: "-20",
+  });
+  catAlphaSlider.addEventListener("input", (ev) => {
+    const val = Number(ev.target.value);
+    if (val <= -20) {
+      minAlphaPct = null;
+      catAlphaBadge.textContent = "Any Alpha";
+    } else {
+      minAlphaPct = val;
+      catAlphaBadge.textContent = `≥ ${val > 0 ? "+" : ""}${val}%`;
+    }
+    renderFilteredTable();
+  });
+
   const resetBtn = el("button.small", {
     type: "button",
     text: "Reset Sliders",
@@ -897,6 +1014,8 @@ function catalogueSection(everything) {
       maxRisk = null;
       maxVolPct = null;
       minSharpe = null;
+      maxBeta = null;
+      minAlphaPct = null;
       feeSlider.value = "100";
       feeBadge.textContent = "Any Fee";
       ret1ySlider.value = "-30";
@@ -907,6 +1026,10 @@ function catalogueSection(everything) {
       volBadge.textContent = "Any Volatility";
       sharpeSlider.value = "-0.5";
       sharpeBadge.textContent = "Any Sharpe";
+      catBetaSlider.value = "2.5";
+      catBetaBadge.textContent = "Any Beta";
+      catAlphaSlider.value = "-20";
+      catAlphaBadge.textContent = "Any Alpha";
       renderFilteredTable();
     },
   });
@@ -943,6 +1066,18 @@ function catalogueSection(everything) {
       sharpeSlider,
       el("div.slider-range-labels", el("span", { text: "Any (<0)" }), el("span", { text: "0.75" }), el("span", { text: "+2.0" })),
     ),
+    el(
+      "div.slider-filter-group",
+      el("div.slider-filter-header", el("span", { text: "Max Beta (12M)" }), catBetaBadge),
+      catBetaSlider,
+      el("div.slider-range-labels", el("span", { text: "0.2" }), el("span", { text: "1.0" }), el("span", { text: "Any (≥2.5)" })),
+    ),
+    el(
+      "div.slider-filter-group",
+      el("div.slider-filter-header", el("span", { text: "Min Alpha (12M)" }), catAlphaBadge),
+      catAlphaSlider,
+      el("div.slider-range-labels", el("span", { text: "Any" }), el("span", { text: "+5%" }), el("span", { text: "+30%" })),
+    ),
     resetBtn,
   );
 
@@ -972,7 +1107,7 @@ const COMPARE_RANGES = [
 ];
 let compareRange = "1Y";
 
-export function comparisonChart(entries, holdings) {
+export function comparisonChart(entries, holdings, onCompareChange = null) {
   const pool = [
     { key: "PORTFOLIO", name: "Total portfolio", isPortfolio: true },
     ...holdings.map((h) => ({ key: h.instrument, name: h.name, held: true })),
@@ -987,6 +1122,7 @@ export function comparisonChart(entries, holdings) {
   const rangeBox = el("div.ranges", { style: "margin: 0.5rem 0 0.8rem;" });
 
   const draw = async () => {
+    onCompareChange?.();
     const keys = [...compared];
     const chipNodes = keys.map((k) =>
       el(
@@ -1183,6 +1319,105 @@ export function comparisonChart(entries, holdings) {
   );
 }
 
+function watchlistBetaAlphaSection(entries, everything, over) {
+  const byKey = new Map();
+  for (const e of everything || []) byKey.set(e.instrument, e);
+  for (const e of entries || []) {
+    if (!byKey.has(e.instrument)) byKey.set(e.instrument, e);
+  }
+  const holdingByKey = new Map((over?.holdings || []).map((h) => [h.instrument, h]));
+
+  const items = [];
+  const seen = new Set();
+
+  const addItem = (key, kind) => {
+    if (!key || key === "PORTFOLIO" || seen.has(key)) return;
+    seen.add(key);
+    const e = byKey.get(key);
+    const h = holdingByKey.get(key);
+    if (e?.performance) {
+      items.push({
+        key,
+        label: key,
+        name: e.name,
+        kind,
+        beta: e.performance.beta_1y,
+        alpha: e.performance.alpha_1y,
+        r2: e.performance.beta_r2,
+        obs: e.performance.beta_obs,
+        betaPrev: e.performance.beta_1y_prev,
+        alphaPrev: e.performance.alpha_1y_prev,
+        ret1m: e.performance.ret_1m,
+        ret3m: e.performance.ret_3m,
+        ret6m: e.performance.ret_6m,
+        ret1y: e.performance.ret_1y,
+      });
+    } else if (h) {
+      items.push({
+        key,
+        label: key,
+        name: h.name,
+        kind,
+        beta: h.beta,
+        alpha: h.alpha,
+        r2: h.beta_r2,
+        obs: h.beta_obs,
+        betaPrev: h.beta_prev,
+        alphaPrev: h.alpha_prev,
+        ret1m: h.ret_1m,
+        ret3m: h.ret_3m,
+        ret6m: h.ret_6m,
+        ret1y: h.ret_1y,
+      });
+    }
+  };
+
+  for (const e of entries || []) {
+    if (e.asset_class !== "STOCK") addItem(e.instrument, "watch");
+  }
+  for (const k of compared) addItem(k, "compare");
+
+  if (over?.beta?.expected?.all) {
+    items.push({
+      key: "__PORT_ALL__",
+      label: "Port (All)",
+      name: "Expected Portfolio Avg (incl. cash & overnight)",
+      kind: "portfolio",
+      beta: over.beta.expected.all.beta,
+      alpha: over.beta.expected.all.alpha,
+      r2: over.beta.expected.all.r2,
+      betaPrev: over.beta.expected_prev?.all?.beta,
+      alphaPrev: over.beta.expected_prev?.all?.alpha,
+      ret1y: over.top_returns?.find((t) => t.range_key === "1Y")?.twr,
+      ret6m: over.top_returns?.find((t) => t.range_key === "6M")?.twr,
+      ret3m: over.top_returns?.find((t) => t.range_key === "3M")?.twr,
+      ret1m: over.top_returns?.find((t) => t.range_key === "1M")?.twr,
+    });
+  }
+  if (over?.beta?.expected?.equity_gold) {
+    items.push({
+      key: "__PORT_EQ__",
+      label: "Port (Eq+Gold)",
+      name: "Expected Portfolio Avg (Equity + Gold sleeve)",
+      kind: "portfolio",
+      beta: over.beta.expected.equity_gold.beta,
+      alpha: over.beta.expected.equity_gold.alpha,
+      r2: over.beta.expected.equity_gold.r2,
+      betaPrev: over.beta.expected_prev?.equity_gold?.beta,
+      alphaPrev: over.beta.expected_prev?.equity_gold?.alpha,
+    });
+  }
+
+  return betaAlphaChart({
+    title: "Watchlist & Compared Risk vs. Excess Return (Beta vs. Alpha)",
+    subtitle: `Portfolio Avg, watched ETFs/funds, and any ticker selected in the comparison chart above (vs ${over?.beta?.benchmark || "MSCI ACWI"} · marker size = 12M return).`,
+    benchmark: over?.beta?.benchmark || "MSCI ACWI",
+    items,
+    allowHide: true,
+    hiddenKeys: hiddenBetaAlphaKeys,
+  });
+}
+
 /*
  * A category picker for one holding.
  *
@@ -1205,6 +1440,8 @@ function leaderboardSection(onCompare) {
   let min1yPct = null;
   let maxVolPct = null;
   let minSharpe = null;
+  let maxBeta = null;
+  let minAlphaPct = null;
 
   const columns = [
     {
@@ -1214,18 +1451,22 @@ function leaderboardSection(onCompare) {
       render: (c) => ({
         node: el(
           "span",
+          { title: c.name },
           el("strong", { text: `#${c._origRank}` }),
           " ",
           el("button.linklike", {
             type: "button",
             text: c.instrument,
-            title: `Add ${c.instrument} to comparison chart.`,
+            title: `${c.name} — add ${c.instrument} to comparison chart.`,
             onclick: () => onCompare && onCompare(c.instrument),
           }),
           " ",
-          el("span.muted", { text: c.name }),
+          el("span.muted", {
+            text: c.name,
+            title: c.name,
+            style: "display: inline-block; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;",
+          }),
         ),
-        cls: "name",
       }),
     },
     {
@@ -1250,21 +1491,21 @@ function leaderboardSection(onCompare) {
       render: (c) => ({ text: f.pct(c.ret_6m, { sign: true }), cls: f.tone(c.ret_6m) }),
     },
     {
-      label: "1 Year",
+      label: "1Y\nRet",
       tooltip: "1-year total return",
       key: (c) => f.num(c.ret_1y),
       type: "pct",
       render: (c) => ({ text: f.pct(c.ret_1y, { sign: true }), cls: f.tone(c.ret_1y) }),
     },
     {
-      label: "3Y Ann.",
+      label: "3Y\nAnn",
       tooltip: "3-year annualized total return",
       key: (c) => f.num(c.ret_3y_ann),
       type: "pct",
       render: (c) => ({ text: f.pct(c.ret_3y_ann, { sign: true }), cls: f.tone(c.ret_3y_ann) }),
     },
     {
-      label: "Volatility",
+      label: "Vol",
       tooltip: "Annualized standard deviation of returns: measures how much the price fluctuates over time. Higher means larger swings and risk.",
       key: (c) => f.num(c.vol_1y ?? c.vol_3y),
       type: "pct",
@@ -1289,6 +1530,30 @@ function leaderboardSection(onCompare) {
           title: "Sharpe ratio: excess return over risk-free rate divided by volatility. Higher is better.",
         };
       },
+    },
+    {
+      label: "Beta\n(12M)",
+      tooltip: "12-month weekly EUR beta vs MSCI ACWI",
+      key: (c) => f.num(c.beta_1y),
+      type: "num",
+      render: (c) => ({ text: f.beta(c.beta_1y), cls: "num" }),
+    },
+    {
+      label: "Alpha\n(12M)",
+      tooltip: "12-month annualised Jensen's alpha vs MSCI ACWI (2.5% risk-free hurdle)",
+      key: (c) => f.num(c.alpha_1y),
+      type: "pct",
+      render: (c) => ({
+        text: f.has(c.alpha_1y) ? f.pct(c.alpha_1y, { sign: true }) : "—",
+        cls: f.tone(c.alpha_1y),
+      }),
+    },
+    {
+      label: "R²",
+      tooltip: "Variance explained by the market benchmark (green ≥50%, amber 20–49%, grey <20%)",
+      key: (c) => f.num(c.beta_r2),
+      type: "pct",
+      render: (c) => ({ node: r2Badge(c.beta_r2, c.beta_obs) }),
     },
     {
       label: "Fee",
@@ -1335,6 +1600,16 @@ function leaderboardSection(onCompare) {
       if (minSharpe !== null) {
         const s = c.sharpe_3y ?? c.sharpe_1y;
         if (s === null || s === undefined || Number(s) < minSharpe) {
+          return false;
+        }
+      }
+      if (maxBeta !== null) {
+        if (c.beta_1y === null || c.beta_1y === undefined || Number(c.beta_1y) > maxBeta) {
+          return false;
+        }
+      }
+      if (minAlphaPct !== null) {
+        if (c.alpha_1y === null || c.alpha_1y === undefined || Number(c.alpha_1y) < minAlphaPct / 100) {
           return false;
         }
       }
@@ -1437,6 +1712,46 @@ function leaderboardSection(onCompare) {
     renderFilteredCandidates();
   });
 
+  const lbBetaBadge = el("span.slider-filter-badge", { text: "Any Beta" });
+  const lbBetaSlider = el("input.slider-range-input", {
+    type: "range",
+    min: "0.2",
+    max: "2.5",
+    step: "0.1",
+    value: "2.5",
+  });
+  lbBetaSlider.addEventListener("input", (ev) => {
+    const val = Number(ev.target.value);
+    if (val >= 2.5) {
+      maxBeta = null;
+      lbBetaBadge.textContent = "Any Beta";
+    } else {
+      maxBeta = val;
+      lbBetaBadge.textContent = `≤ ${val.toFixed(1)}`;
+    }
+    renderFilteredCandidates();
+  });
+
+  const lbAlphaBadge = el("span.slider-filter-badge", { text: "Any Alpha" });
+  const lbAlphaSlider = el("input.slider-range-input", {
+    type: "range",
+    min: "-20",
+    max: "30",
+    step: "5",
+    value: "-20",
+  });
+  lbAlphaSlider.addEventListener("input", (ev) => {
+    const val = Number(ev.target.value);
+    if (val <= -20) {
+      minAlphaPct = null;
+      lbAlphaBadge.textContent = "Any Alpha";
+    } else {
+      minAlphaPct = val;
+      lbAlphaBadge.textContent = `≥ ${val > 0 ? "+" : ""}${val}%`;
+    }
+    renderFilteredCandidates();
+  });
+
   const resetBtn = el("button.small", {
     type: "button",
     text: "Reset Sliders",
@@ -1445,12 +1760,18 @@ function leaderboardSection(onCompare) {
       min1yPct = null;
       maxVolPct = null;
       minSharpe = null;
+      maxBeta = null;
+      minAlphaPct = null;
       ret1ySlider.value = "-30";
       ret1yBadge.textContent = "Any Return";
       volSlider.value = "45";
       volBadge.textContent = "Any Volatility";
       sharpeSlider.value = "-0.5";
       sharpeBadge.textContent = "Any Sharpe";
+      lbBetaSlider.value = "2.5";
+      lbBetaBadge.textContent = "Any Beta";
+      lbAlphaSlider.value = "-20";
+      lbAlphaBadge.textContent = "Any Alpha";
       renderFilteredCandidates();
     },
   });
@@ -1474,6 +1795,18 @@ function leaderboardSection(onCompare) {
       el("div.slider-filter-header", el("span", { text: "Min Sharpe Ratio" }), sharpeBadge),
       sharpeSlider,
       el("div.slider-range-labels", el("span", { text: "Any (<0)" }), el("span", { text: "0.75" }), el("span", { text: "+2.0" })),
+    ),
+    el(
+      "div.slider-filter-group",
+      el("div.slider-filter-header", el("span", { text: "Max Beta (12M)" }), lbBetaBadge),
+      lbBetaSlider,
+      el("div.slider-range-labels", el("span", { text: "0.2" }), el("span", { text: "1.0" }), el("span", { text: "Any (≥2.5)" })),
+    ),
+    el(
+      "div.slider-filter-group",
+      el("div.slider-filter-header", el("span", { text: "Min Alpha (12M)" }), lbAlphaBadge),
+      lbAlphaSlider,
+      el("div.slider-range-labels", el("span", { text: "Any" }), el("span", { text: "+5%" }), el("span", { text: "+30%" })),
     ),
     resetBtn,
   );
@@ -2049,6 +2382,30 @@ export function stockBargainFinderSection(onCompare) {
         defaultSort: currentView === "qarp",
         defaultDir: "desc",
         render: (s) => qualityCell(s),
+      },
+      {
+        label: "Beta (12M)",
+        tooltip: "12-month weekly EUR beta vs MSCI ACWI",
+        key: (s) => f.num(s.beta_1y),
+        type: "num",
+        render: (s) => ({ text: f.beta(s.beta_1y), cls: "num" }),
+      },
+      {
+        label: "Alpha (12M)",
+        tooltip: "12-month annualised Jensen's alpha vs MSCI ACWI (2.5% risk-free hurdle)",
+        key: (s) => f.num(s.alpha_1y),
+        type: "pct",
+        render: (s) => ({
+          text: f.has(s.alpha_1y) ? f.pct(s.alpha_1y, { sign: true }) : "—",
+          cls: f.tone(s.alpha_1y),
+        }),
+      },
+      {
+        label: "R²",
+        tooltip: "Variance explained by the market benchmark (green ≥50%, amber 20–49%, grey <20%)",
+        key: (s) => f.num(s.beta_r2),
+        type: "pct",
+        render: (s) => ({ node: r2Badge(s.beta_r2, s.beta_obs) }),
       },
     ];
 

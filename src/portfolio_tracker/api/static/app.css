@@ -276,6 +276,7 @@ th {
   font-size: .78rem;
   text-transform: uppercase;
   letter-spacing: .05em;
+  white-space: pre-line;
 }
 tbody tr:hover { background: var(--bg-sunken); }
 td.name { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; }

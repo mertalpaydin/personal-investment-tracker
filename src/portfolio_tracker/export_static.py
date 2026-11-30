@@ -193,6 +193,24 @@ def build_snapshot_payload(
                 p_key = normalize_endpoint_key(peer_path, peer_params)
                 endpoints[p_key] = _fetch_entry(client, peer_path, peer_params)
 
+        # Also include price series for top 10 leaderboard candidates per risk level
+        # so "Compare anything against anything" works for top performers in static mode.
+        lb_series_keys: set[str] = set()
+        for lvl in range(1, 8):
+            lb_key = normalize_endpoint_key(
+                "/api/peers/leaderboard", {"risk_level": lvl, "top": 500}
+            )
+            lb_entry = endpoints.get(lb_key, {})
+            if lb_entry.get("__ok__") and isinstance(lb_entry.get("body"), dict):
+                for cand in (lb_entry["body"].get("candidates") or [])[:10]:
+                    inst = cand.get("instrument")
+                    if inst and str(inst) not in series_keys:
+                        lb_series_keys.add(str(inst))
+        for inst_key in sorted(lb_series_keys):
+            encoded = urllib_quote(inst_key, safe="")
+            series_path = f"/api/instruments/{encoded}/series"
+            endpoints[series_path] = _fetch_entry(client, series_path)
+
         # Precompute rebalance calculator responses for each preset
         presets_entry = endpoints.get("/api/rebalance/presets", {})
         if presets_entry.get("__ok__") and isinstance(presets_entry.get("body"), dict):
@@ -279,6 +297,7 @@ def build_static_site(
     token: str,
     *,
     include_encrypted_db: bool = True,
+    include_universe_series: bool = False,
     iterations: int = crypto.PBKDF2_ITERATIONS,
 ) -> Path:
     """Build the complete static site with an AES-256-GCM encrypted snapshot."""
@@ -286,7 +305,7 @@ def build_static_site(
     if len(cleaned_token) < 6:
         raise ValueError("Access token must be at least 6 characters long.")
 
-    payload = build_snapshot_payload(db_path)
+    payload = build_snapshot_payload(db_path, include_universe_series=include_universe_series)
     envelope = crypto.encrypt_snapshot(payload, cleaned_token, iterations=iterations)
 
     if out_dir.exists():

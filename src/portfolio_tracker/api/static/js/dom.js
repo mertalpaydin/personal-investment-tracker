@@ -122,3 +122,30 @@ export function heading(text, german = null) {
 export function link(href, text, attrs = {}) {
   return el("a", { href, text, ...attrs });
 }
+
+/** Color-coded R-squared badge showing how much of variance is explained by beta. */
+export function r2Badge(r2, obs = null) {
+  if (r2 === null || r2 === undefined || Number.isNaN(Number(r2))) {
+    return el("span.muted", { text: "—" });
+  }
+  const v = Number(r2);
+  const pct = `${Math.round(v * 100)}%`;
+  let bg = "rgba(100, 116, 139, 0.14)";
+  let color = "#64748b";
+  let fit = "Low fit — mostly idiosyncratic / uncorrelated";
+  if (v >= 0.5) {
+    bg = "rgba(22, 163, 74, 0.14)";
+    color = "#15803d";
+    fit = "High fit — beta explains most movement";
+  } else if (v >= 0.2) {
+    bg = "rgba(217, 119, 6, 0.14)";
+    color = "#b45309";
+    fit = "Moderate fit — partial market correlation";
+  }
+  const obsNote = obs ? ` (${obs}w)` : "";
+  return el("span.tag", {
+    text: pct,
+    title: `R² = ${pct}: ${fit}${obsNote}`,
+    style: `background: ${bg}; color: ${color}; font-weight: 600; border-radius: 4px; padding: 2px 6px; font-size: 0.75rem; display: inline-block; white-space: nowrap;`,
+  });
+}

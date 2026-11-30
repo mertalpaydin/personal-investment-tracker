@@ -137,3 +137,10 @@ export function tone(value) {
 export function iso(d) {
   return d.toISOString().slice(0, 10);
 }
+
+/** Format a 12M beta value to 2 decimal places, or DASH when missing. */
+export function beta(value) {
+  const v = num(value);
+  if (v === null) return DASH;
+  return v.toFixed(2);
+}

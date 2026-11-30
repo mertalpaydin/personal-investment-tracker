@@ -286,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out,
         token=token,
         include_encrypted_db=not args.no_vault,
+        include_universe_series=True,
     )
     size_kb = snap_path.stat().st_size / 1024
     print(f"Created {snap_path.relative_to(REPO_ROOT)} ({size_kb:.1f} KB)")

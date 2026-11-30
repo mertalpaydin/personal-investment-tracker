@@ -34,7 +34,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from portfolio_tracker.api.deps import get_db
-from portfolio_tracker.core import attribution, cash, goal, returns
+from portfolio_tracker.core import attribution, beta, cash, goal, performance, returns
 from portfolio_tracker.money import ZERO
 
 router = APIRouter(tags=["overview"])
@@ -509,11 +509,33 @@ def overview(
     )
 
     holdings = _holdings(conn, person_id, window)
+    betas_by_id, betas_prev_by_id = beta.all_instrument_betas_with_prev(conn, as_of=window.end)
+    inst_info = {
+        str(r["import_key"]): (int(r["id"]), str(r["currency"]))
+        for r in conn.execute("SELECT id, import_key, currency FROM instrument").fetchall()
+    }
     for entry in holdings:
         found = contributions.get(entry["instrument"])
         # Percentage points of the portfolio's return, which is a different
         # question from `own_return` and is labelled as one on the page.
         entry["contribution"] = _num(found.total) if found else None
+        info = inst_info.get(entry["instrument"])
+        iid = info[0] if info else None
+        b_est = betas_by_id.get(iid) if iid is not None else None
+        p_est = betas_prev_by_id.get(iid) if iid is not None else None
+        entry["beta"] = round(b_est.beta, 4) if b_est and b_est.beta is not None else None
+        entry["alpha"] = round(b_est.alpha, 4) if b_est and b_est.alpha is not None else None
+        entry["beta_r2"] = round(b_est.r2, 4) if b_est and b_est.r2 is not None else None
+        entry["beta_obs"] = b_est.obs if b_est else 0
+        entry["beta_prev"] = round(p_est.beta, 4) if p_est and p_est.beta is not None else None
+        entry["alpha_prev"] = round(p_est.alpha, 4) if p_est and p_est.alpha is not None else None
+        entry["beta_r2_prev"] = round(p_est.r2, 4) if p_est and p_est.r2 is not None else None
+        if info is not None:
+            m = performance.metrics(conn, info[0], import_key=entry["instrument"], currency=info[1])
+            entry["ret_1m"] = _num(m.ret_1m)
+            entry["ret_3m"] = _num(m.ret_3m)
+            entry["ret_6m"] = _num(m.ret_6m)
+            entry["ret_1y"] = _num(m.ret_1y)
 
     unfunded = cash.compute_flows(conn).unfunded
     unexplained = sum((event.amount for event in unfunded if event.currency == "EUR"), ZERO)
@@ -580,6 +602,37 @@ def overview(
         "cumulative_dividends": _cumulative_dividends(conn, person_id),
         "closed_trades": _closed_trades(conn, person_id),
     }
+
+    try:
+        pb = beta.portfolio_beta(conn, person_id=person_id, as_of=window.end)
+
+        def _bdict(est: beta.BetaEstimate) -> dict[str, Any]:
+            return {
+                "beta": round(est.beta, 4) if est.beta is not None else None,
+                "alpha": round(est.alpha, 4) if est.alpha is not None else None,
+                "r2": round(est.r2, 4) if est.r2 is not None else None,
+                "obs": est.obs,
+            }
+
+        body["beta"] = {
+            "benchmark": pb.benchmark,
+            "historical": {
+                "all": _bdict(pb.historical_all),
+                "equity_gold": _bdict(pb.historical_equity_gold),
+            },
+            "expected": {
+                "all": _bdict(pb.expected_all),
+                "equity_gold": _bdict(pb.expected_equity_gold),
+            },
+            "expected_prev": {
+                "all": _bdict(pb.expected_all_prev) if pb.expected_all_prev else None,
+                "equity_gold": (
+                    _bdict(pb.expected_equity_gold_prev) if pb.expected_equity_gold_prev else None
+                ),
+            },
+        }
+    except Exception:
+        body["beta"] = None
 
     try:
         progress = goal.progress(conn, person_id=person_id)
