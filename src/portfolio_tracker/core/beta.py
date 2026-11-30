@@ -26,6 +26,10 @@ RF_ANNUAL = 0.025  # Risk-free rate for Jensen's Alpha (matches Sharpe 2.5% hurd
 _CASH_LIKE_BUCKETS = frozenset({"CASH", "MONEY_MARKET"})
 _CASH_LIKE_KEYS = frozenset({"EGV2", "EGV2.DE"})
 
+# Stamp-keyed cache for batch beta/alpha calls so repeated API hits
+# (e.g. 8 overview ranges + 7 leaderboard levels) compute once per DB state.
+_BETA_CACHE: dict[tuple[object, ...], dict[int, BetaEstimate]] = {}
+
 
 @dataclass(frozen=True)
 class BetaEstimate:
@@ -170,6 +174,18 @@ def all_instrument_betas(
         row = conn.execute("SELECT max(date) AS d FROM price").fetchone()
         as_of = date.fromisoformat(str(row["d"])) if row and row["d"] else date.today()
 
+    stamp_row = conn.execute("SELECT count(*) AS n, max(date) AS d FROM price").fetchone()
+    bench_id, bench_key, _ = resolve_benchmark(conn)
+    cache_key = (
+        as_of.isoformat(),
+        bench_id,
+        bench_key,
+        int(stamp_row["n"]) if stamp_row else 0,
+        str(stamp_row["d"]) if stamp_row else None,
+    )
+    if cache_key in _BETA_CACHE:
+        return _BETA_CACHE[cache_key]
+
     bench_data = _benchmark_returns(conn, as_of)
     rows = conn.execute(
         """
@@ -180,12 +196,16 @@ def all_instrument_betas(
         """
     ).fetchall()
 
-    return {
+    result = {
         int(r["id"]): instrument_beta(
             conn, int(r["id"]), currency=str(r["currency"]), as_of=as_of, bench_data=bench_data
         )
         for r in rows
     }
+    if len(_BETA_CACHE) > 8:
+        _BETA_CACHE.clear()
+    _BETA_CACHE[cache_key] = result
+    return result
 
 
 def all_instrument_betas_with_prev(
