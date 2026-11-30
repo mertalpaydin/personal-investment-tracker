@@ -97,6 +97,8 @@ def build_snapshot_payload(
             ("/api/health/data", None),
             ("/api/portfolio", None),
             ("/api/positions", None),
+            ("/api/exposure/concentration", {"top": 30}),
+            ("/api/look-through", None),
             ("/api/returns", None),
             ("/api/returns/series", None),
             ("/api/brief", None),
