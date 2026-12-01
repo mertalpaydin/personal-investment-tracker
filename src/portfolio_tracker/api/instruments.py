@@ -611,6 +611,10 @@ def portfolio_peers(
     return {**body, **result.as_dict()}
 
 
+def _round_opt(val: float | None, digits: int = 4) -> float | None:
+    return round(val, digits) if val is not None else None
+
+
 @router.get("/api/stocks/fundamentals")
 def stock_fundamentals_list(
     conn: sqlite3.Connection = Depends(get_db),
@@ -697,22 +701,19 @@ def stock_fundamentals_list(
                 "years_reported": item.years_reported,
                 "vol_1y": _num(item.vol_1y),
                 "max_dd_3y": _num(item.max_dd_3y),
-                "beta_1y": (
-                    round(betas_by_id[item.instrument_id].beta, 4)
+                "beta_1y": _round_opt(
+                    betas_by_id[item.instrument_id].beta
                     if item.instrument_id in betas_by_id
-                    and betas_by_id[item.instrument_id].beta is not None
                     else None
                 ),
-                "alpha_1y": (
-                    round(betas_by_id[item.instrument_id].alpha, 4)
+                "alpha_1y": _round_opt(
+                    betas_by_id[item.instrument_id].alpha
                     if item.instrument_id in betas_by_id
-                    and betas_by_id[item.instrument_id].alpha is not None
                     else None
                 ),
-                "beta_r2": (
-                    round(betas_by_id[item.instrument_id].r2, 4)
+                "beta_r2": _round_opt(
+                    betas_by_id[item.instrument_id].r2
                     if item.instrument_id in betas_by_id
-                    and betas_by_id[item.instrument_id].r2 is not None
                     else None
                 ),
                 "beta_obs": (

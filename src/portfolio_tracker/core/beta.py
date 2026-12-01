@@ -10,8 +10,10 @@ market-close offsets do not bias same-day covariance toward zero.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import TypeVar
 
 from portfolio_tracker.core import performance, settings
 
@@ -80,11 +82,14 @@ def _daily_returns_from_points(points: list[performance.Point]) -> dict[date, fl
     return out
 
 
+_K = TypeVar("_K")
+
+
 def _ols_beta_r2(
-    xs_map: dict[object, float], ys_map: dict[object, float], periods_per_year: float = 52.0
+    xs_map: Mapping[_K, float], ys_map: Mapping[_K, float], periods_per_year: float = 52.0
 ) -> tuple[float | None, float | None, float | None, int]:
     """Compute OLS slope (beta), R^2, and annualized Jensen's alpha on aligned keys."""
-    common = sorted(set(xs_map.keys()) & set(ys_map.keys()))
+    common = list(set(xs_map.keys()) & set(ys_map.keys()))
     n = len(common)
     if n < 10:
         return None, None, None, n
