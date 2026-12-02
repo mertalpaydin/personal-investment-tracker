@@ -119,7 +119,7 @@ def _push_gh_pages(dist_dir: Path, branch: str = "gh-pages") -> None:
         shutil.copytree(dist_dir, stage_dir)
 
         def git(*args: str) -> None:
-            subprocess.run(["git", *args], cwd=stage_dir, check=True, timeout=60)
+            subprocess.run(["git", *args], cwd=stage_dir, check=True, timeout=180)
 
         git("init", "-b", branch)
         git("config", "user.name", user_name)
