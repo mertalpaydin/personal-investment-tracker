@@ -248,6 +248,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Decrypt a vault.enc file back into --db (used by GitHub Actions).",
     )
+    parser.add_argument(
+        "--daily-stamp",
+        type=str,
+        default=None,
+        help="Optional YYYY-MM-DD market-day stamp written to dist/last_daily_run.txt.",
+    )
     args = parser.parse_args(argv)
 
     from portfolio_tracker.core import crypto
@@ -290,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     size_kb = snap_path.stat().st_size / 1024
     print(f"Created {snap_path.relative_to(REPO_ROOT)} ({size_kb:.1f} KB)")
+
+    if args.daily_stamp:
+        stamp_file = args.out / "last_daily_run.txt"
+        stamp_file.write_text(f"{args.daily_stamp.strip()}\n", encoding="utf-8")
 
     if args.build_only:
         print(f"Static site ready in {args.out}")

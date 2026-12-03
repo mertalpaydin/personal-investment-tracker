@@ -40,7 +40,7 @@ from pathlib import Path
 
 from portfolio_tracker.core import fx as core_fx
 from portfolio_tracker.core import locking, rebuild
-from portfolio_tracker.core.calendars import business_days_between
+from portfolio_tracker.core.calendars import business_days_between, latest_closed_market_day
 from portfolio_tracker.db import migrate as migrations
 from portfolio_tracker.db.connection import connect, transaction, wal_checkpoint
 from portfolio_tracker.ingest import dividends as ingest_dividends
@@ -213,7 +213,7 @@ def run_update(
     ``update_run`` table, which is what the page reads.
     """
     target = Path(db_path)
-    horizon = end or date.today()
+    horizon = end or latest_closed_market_day()
 
     with connect(target) as conn:
         try:

@@ -316,3 +316,23 @@ def test_the_daily_run_writes_no_snapshot_without_fundamentals(db_path: Path) ->
     n = conn.execute("SELECT count(*) AS n FROM stock_score_snapshot").fetchone()["n"]
     conn.close()
     assert n == 0
+
+
+def test_latest_closed_market_day_respects_xetra_close() -> None:
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    from portfolio_tracker.core.calendars import latest_closed_market_day
+
+    berlin = ZoneInfo("Europe/Berlin")
+    # 17:34 CET -> yesterday
+    assert latest_closed_market_day(datetime(2026, 12, 3, 17, 34, tzinfo=berlin)) == date(
+        2026, 12, 2
+    )
+    # 17:35 CET -> today
+    assert latest_closed_market_day(datetime(2026, 12, 3, 17, 35, tzinfo=berlin)) == date(
+        2026, 12, 3
+    )
+    # 15:30 UTC in summer (17:30 CEST) -> yesterday; 15:35 UTC (17:35 CEST) -> today
+    assert latest_closed_market_day(datetime(2026, 7, 1, 15, 30, tzinfo=UTC)) == date(2026, 6, 30)
+    assert latest_closed_market_day(datetime(2026, 7, 1, 15, 35, tzinfo=UTC)) == date(2026, 7, 1)

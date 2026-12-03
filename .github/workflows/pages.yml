@@ -2,9 +2,16 @@ name: Refresh Encrypted GitHub Pages Snapshot
 
 on:
   schedule:
-    # Every weekday at 17:23 UTC (18:23 CET, off-peak minute after German market close)
-    - cron: "23 17 * * 1-5"
+    # Backup weekday trigger at 18:47 UTC (19:47 CET / 20:47 CEST), after the external cron.
+    # Skips automatically if today's Xetra market day already ran.
+    - cron: "47 18 * * 1-5"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Run even if today's Xetra market-day update already completed"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: pages-snapshot
@@ -13,7 +20,6 @@ concurrency:
 permissions:
   contents: write
   pages: write
-  id-token: write
 
 env:
   UV_FROZEN: "1"
@@ -25,33 +31,51 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Fetch encrypted database vault and check once-per-day guard
+        id: vault
+        env:
+          FORCE_RUN: ${{ inputs.force || 'false' }}
+        run: |
+          MARKET_DAY=$(python3 -c 'from datetime import datetime, timedelta; from zoneinfo import ZoneInfo; now = datetime.now(ZoneInfo("Europe/Berlin")); print((now.date() - timedelta(days=1) if (now.hour, now.minute) < (17, 35) else now.date()).isoformat())')
+          echo "market_day=$MARKET_DAY" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages:refs/remotes/origin/gh-pages
+            LAST_DAY=""
+            if git cat-file -e origin/gh-pages:last_daily_run.txt 2>/dev/null; then
+              LAST_DAY=$(git show origin/gh-pages:last_daily_run.txt | tr -d '[:space:]')
+            fi
+            if [ "$FORCE_RUN" != "true" ] && [ "$LAST_DAY" = "$MARKET_DAY" ]; then
+              echo "Daily update for Xetra market day $MARKET_DAY already completed. Skipping."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if git cat-file -e origin/gh-pages:vault.enc 2>/dev/null; then
+              git show origin/gh-pages:vault.enc > vault.enc
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              echo "should_run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "No vault.enc found on gh-pages. Run 'uv run python publish.py' locally first."
+              echo "found=false" >> "$GITHUB_OUTPUT"
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Branch gh-pages does not exist yet. Run 'uv run python publish.py' locally first."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup uv
+        if: steps.vault.outputs.should_run == 'true'
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
 
       - name: Install dependencies
+        if: steps.vault.outputs.should_run == 'true'
         run: uv sync --all-extras --dev
 
-      - name: Fetch encrypted database vault from gh-pages
-        id: vault
-        run: |
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
-            git fetch origin gh-pages:refs/remotes/origin/gh-pages
-            if git cat-file -e origin/gh-pages:vault.enc 2>/dev/null; then
-              git show origin/gh-pages:vault.enc > vault.enc
-              echo "found=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "No vault.enc found on gh-pages. Run 'uv run python publish.py' locally first."
-              echo "found=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "Branch gh-pages does not exist yet. Run 'uv run python publish.py' locally first."
-            echo "found=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Decrypt vault, refresh FX & market prices, and publish encrypted snapshot
-        if: steps.vault.outputs.found == 'true'
+        if: steps.vault.outputs.should_run == 'true'
         env:
           PT_ACCESS_TOKEN: ${{ secrets.PT_ACCESS_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -65,10 +89,10 @@ jobs:
           uv run pt fetch-fx || echo "::warning::FX fetch encountered a transient issue; continuing with stored rates."
           uv run pt fetch-prices || echo "::warning::Price fetch encountered a transient issue; continuing with stored prices."
           uv run pt rebuild
-          uv run python publish.py
+          uv run python publish.py --daily-stamp "${{ steps.vault.outputs.market_day }}"
 
       - name: Send Daily Portfolio Summary Email
-        if: steps.vault.outputs.found == 'true'
+        if: steps.vault.outputs.should_run == 'true'
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
           SMTP_PORT: ${{ secrets.SMTP_PORT || '465' }}
@@ -77,16 +101,3 @@ jobs:
           SMTP_TO: ${{ secrets.SMTP_TO }}
         run: |
           uv run python scripts/send_daily_summary.py
-
-      - name: Deploy to GitHub Pages
-        if: steps.vault.outputs.found == 'true'
-        continue-on-error: true
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: dist
-
-      - name: Publish GitHub Pages deployment
-        if: steps.vault.outputs.found == 'true'
-        continue-on-error: true
-        id: deployment
-        uses: actions/deploy-pages@v4

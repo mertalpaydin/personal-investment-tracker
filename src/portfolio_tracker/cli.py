@@ -9,11 +9,10 @@ from __future__ import annotations
 import csv
 import json
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
-from zoneinfo import ZoneInfo
 
 import typer
 
@@ -27,7 +26,7 @@ from portfolio_tracker import (
     cli_vorabpauschale,
 )
 from portfolio_tracker import seeds as instrument_seeds
-from portfolio_tracker.core import attribution, fx, returns, tax, valuation
+from portfolio_tracker.core import attribution, calendars, fx, returns, tax, valuation
 from portfolio_tracker.core import doctor as doctor_checks
 from portfolio_tracker.core import rebuild as rebuild_all
 from portfolio_tracker.db import migrate as migrations
@@ -269,14 +268,6 @@ def seed(
         conn.close()
 
 
-def _default_market_end() -> date:
-    """Latest completed market day in Europe/Berlin (after 17:35 CET/CEST close)."""
-    now_berlin = datetime.now(ZoneInfo("Europe/Berlin"))
-    if (now_berlin.hour, now_berlin.minute) < (17, 35):
-        return now_berlin.date() - timedelta(days=1)
-    return now_berlin.date()
-
-
 @app.command("fetch-prices")
 def fetch_prices(
     db: DbPath = DEFAULT_DB_PATH,
@@ -307,7 +298,7 @@ def fetch_prices(
 
         results = ingest_prices.fetch_all(
             conn,
-            end=date.fromisoformat(end) if end else _default_market_end(),
+            end=date.fromisoformat(end) if end else calendars.latest_closed_market_day(),
             start=date.fromisoformat(start) if start else None,
             providers=providers,
         )

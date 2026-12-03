@@ -280,14 +280,6 @@ instruments:
     trading_calendar: XETRA
     is_fund: false
     risk_bucket: EQ_SINGLE_STOCK
-  EA:
-    name: Electronic Arts
-    asset_class: STOCK
-    currency: USD
-    price_symbol: EA
-    trading_calendar: XETRA
-    is_fund: false
-    risk_bucket: EQ_SINGLE_STOCK
   EXC:
     name: Exelon
     asset_class: STOCK
@@ -741,14 +733,6 @@ instruments:
     asset_class: STOCK
     currency: USD
     price_symbol: VRTX
-    trading_calendar: XETRA
-    is_fund: false
-    risk_bucket: EQ_SINGLE_STOCK
-  WBD:
-    name: Warner Bros Discovery
-    asset_class: STOCK
-    currency: USD
-    price_symbol: WBD
     trading_calendar: XETRA
     is_fund: false
     risk_bucket: EQ_SINGLE_STOCK

@@ -18,8 +18,9 @@ foreign market's move lands on the next grid day.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 Calendar = str
 
@@ -166,3 +167,20 @@ def business_days_between(start: date, end: date, calendar: Calendar = TARGET2) 
     if end <= start:
         return 0
     return len(grid_days(start + timedelta(days=1), end, calendar))
+
+
+#: Europe/Berlin timezone and post-Xetra-close cutoff (17:30 close + 5m buffer).
+BERLIN_TZ = ZoneInfo("Europe/Berlin")
+XETRA_CLOSE_CUTOFF = (17, 35)
+
+
+def latest_closed_market_day(now: datetime | None = None) -> date:
+    """Latest completed Xetra market day in Europe/Berlin (after 17:35 CET/CEST).
+
+    Price fetches must never pull intraday/unclosed prices for today before
+    Xetra closes at 17:30 local time (plus a 5-minute settlement buffer).
+    """
+    now_berlin = now.astimezone(BERLIN_TZ) if now is not None else datetime.now(BERLIN_TZ)
+    if (now_berlin.hour, now_berlin.minute) < XETRA_CLOSE_CUTOFF:
+        return now_berlin.date() - timedelta(days=1)
+    return now_berlin.date()

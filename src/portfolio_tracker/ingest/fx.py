@@ -16,8 +16,10 @@ network.
 from __future__ import annotations
 
 import csv
+import http.client
 import io
 import sqlite3
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -50,14 +52,27 @@ class Observation:
     source: str
 
 
-def _http_get(url: str, *, timeout: int = 30) -> str:
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _http_get(url: str, *, timeout: int = 30, retries: int = 3, backoff: float = 1.5) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": "portfolio-tracker/0.1"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload: bytes = response.read()
-            return payload.decode("utf-8")
-    except urllib.error.URLError as exc:
-        raise FxIngestError(f"could not reach {url}: {exc}") from exc
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload: bytes = response.read()
+                return payload.decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in _RETRYABLE_HTTP_CODES or attempt + 1 >= retries:
+                break
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 >= retries:
+                break
+        time.sleep(backoff * (2**attempt))
+    raise FxIngestError(f"could not reach {url}: {last_exc}") from last_exc
 
 
 def parse_ecb_csv(text: str, quote: str) -> list[Observation]:

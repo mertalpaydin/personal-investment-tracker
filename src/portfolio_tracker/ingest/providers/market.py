@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -283,7 +284,7 @@ class TefasProvider:
         return instrument.price_source == "tefas"
 
     @staticmethod
-    def _post(url: str, payload: bytes) -> str:
+    def _post(url: str, payload: bytes, *, retries: int = 3, backoff: float = 1.5) -> str:
         request = urllib.request.Request(
             url,
             data=payload,
@@ -298,9 +299,20 @@ class TefasProvider:
                 ),
             },
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            body: bytes = response.read()
-            return body.decode("utf-8")
+        retryable_codes = (429, 500, 502, 503, 504)
+        for attempt in range(retries):
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    body: bytes = response.read()
+                    return body.decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                if exc.code not in retryable_codes or attempt + 1 >= retries:
+                    raise
+            except (urllib.error.URLError, http.client.HTTPException, OSError):
+                if attempt + 1 >= retries:
+                    raise
+            time.sleep(backoff * (2**attempt))
+        raise RuntimeError("unreachable")
 
     @classmethod
     def _period_for(cls, start: date, today: date) -> int:
