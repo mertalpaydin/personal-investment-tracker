@@ -278,6 +278,13 @@ def fetch_prices(
     strict: Annotated[
         bool, typer.Option("--strict", help="Exit non-zero if any instrument is under 98%.")
     ] = False,
+    incremental: Annotated[
+        bool,
+        typer.Option(
+            "--incremental/--full",
+            help="Fetch only the last 15 days per instrument (auto-backfills 5y on material diff).",
+        ),
+    ] = False,
     manual_dir: Annotated[
         Path | None,
         typer.Option("--manual-dir", help="Where to read manual price CSVs from."),
@@ -301,6 +308,7 @@ def fetch_prices(
             end=date.fromisoformat(end) if end else calendars.latest_closed_market_day(),
             start=date.fromisoformat(start) if start else None,
             providers=providers,
+            incremental=incremental,
         )
     finally:
         conn.close()

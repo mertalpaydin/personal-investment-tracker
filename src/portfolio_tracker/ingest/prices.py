@@ -43,9 +43,13 @@ PRICE_LEAD_DAYS = 10
 WATCHLIST_BACKFILL_YEARS = 5
 
 #: Days of already-stored history re-requested on an incremental run.
-#: Providers revise a provisional close for a day or two after the fact, and
-#: `store` never overwrites, so the cost of asking again is one small request.
-REFETCH_OVERLAP_DAYS = 5
+#: Checked against stored prices; if any overlapping date differs materially
+#: (e.g. a split or restatement), the run automatically backfills 5 years.
+REFETCH_OVERLAP_DAYS = 15
+
+#: Relative close-price difference on an overlapping date that triggers a
+#: 5-year history backfill during an incremental run (0.5%).
+MATERIAL_DIFF_TOLERANCE = Decimal("0.005")
 
 
 #: When the primary source for an instrument fails with `ProviderUnavailable`
@@ -99,7 +103,7 @@ def priced_instruments(
                i.price_symbol, i.trading_calendar, i.status, i.isin
         FROM instrument i
         WHERE EXISTS (SELECT 1 FROM transaction_ t WHERE t.instrument_id = i.id){clause}
-        ORDER BY i.import_key
+        ORDER BY CASE WHEN i.status = 'OWNED' THEN 0 ELSE 1 END, i.import_key
         """,
         watched,
     ).fetchall()
@@ -168,6 +172,37 @@ def store(
         )
         written += cursor.rowcount
     return written
+
+
+def _has_material_diff(
+    conn: sqlite3.Connection,
+    instrument_id: int,
+    observations: list[PriceObservation],
+    *,
+    tolerance: Decimal = MATERIAL_DIFF_TOLERANCE,
+) -> bool:
+    """True when any overlapping non-manual stored price differs by more than ``tolerance``."""
+    if not observations:
+        return False
+    dates = [obs.on.isoformat() for obs in observations]
+    placeholders = ",".join("?" for _ in dates)
+    rows = conn.execute(
+        f"""
+        SELECT date, close FROM price
+        WHERE instrument_id = ? AND source <> 'manual' AND date IN ({placeholders})
+        """,
+        (instrument_id, *dates),
+    ).fetchall()
+    if not rows:
+        return False
+    stored = {r["date"]: Decimal(str(r["close"])) for r in rows}
+    for obs in observations:
+        prev = stored.get(obs.on.isoformat())
+        if prev is None or prev <= 0:
+            continue
+        if abs(obs.close - prev) / prev > tolerance:
+            return True
+    return False
 
 
 @dataclass
@@ -426,6 +461,33 @@ def run_fetch(
                 observations = _fetch_with_backoff(
                     provider, instrument, window_start, end, weekly=weekly, sleeper=sleeper
                 )
+                if (
+                    incremental
+                    and start is None
+                    and _has_material_diff(conn, instrument.instrument_id, observations)
+                ):
+                    backfill_start = min(
+                        window_for(conn, instrument, end=end, incremental=False),
+                        end - timedelta(days=365 * WATCHLIST_BACKFILL_YEARS),
+                    )
+                    backfill_obs = _fetch_with_backoff(
+                        provider, instrument, backfill_start, end, weekly=weekly, sleeper=sleeper
+                    )
+                    if backfill_obs:
+                        conn.execute(
+                            "DELETE FROM price WHERE instrument_id = ? "
+                            "AND source <> 'manual' AND date BETWEEN ? AND ?",
+                            (
+                                instrument.instrument_id,
+                                backfill_start.isoformat(),
+                                end.isoformat(),
+                            ),
+                        )
+                        observations = backfill_obs
+                        note = (
+                            f"[material price diff in last {REFETCH_OVERLAP_DAYS}d; "
+                            f"backfilled from {backfill_start}]"
+                        )
                 added_any += store(conn, instrument, observations, provider.name)
                 used = provider.name
             except RateLimited as exc:

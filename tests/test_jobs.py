@@ -336,3 +336,91 @@ def test_latest_closed_market_day_respects_xetra_close() -> None:
     # 15:30 UTC in summer (17:30 CEST) -> yesterday; 15:35 UTC (17:35 CEST) -> today
     assert latest_closed_market_day(datetime(2026, 7, 1, 15, 30, tzinfo=UTC)) == date(2026, 6, 30)
     assert latest_closed_market_day(datetime(2026, 7, 1, 15, 35, tzinfo=UTC)) == date(2026, 7, 1)
+
+
+def test_incremental_fetch_backfills_five_years_only_on_material_diff(db_path: Path) -> None:
+    from decimal import Decimal
+
+    from portfolio_tracker.ingest.providers.base import PriceObservation
+
+    class _StubProvider:
+        name = "yfinance"
+
+        def __init__(self, series: dict[date, Decimal]) -> None:
+            self._series = series
+            self.calls: list[tuple[date, date]] = []
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self,
+            instrument: InstrumentRef,
+            start: date,
+            end: date,
+            *,
+            weekly: bool = False,
+        ) -> list[PriceObservation]:
+            self.calls.append((start, end))
+            return [
+                PriceObservation(d, px)
+                for d, px in sorted(self._series.items())
+                if start <= d <= end
+            ]
+
+    conn = connect(db_path)
+    # Seed a stored price on 2026-06-10 at 100.00
+    inst_id = int(
+        conn.execute(
+            "SELECT id FROM instrument WHERE price_source <> 'synthetic' LIMIT 1"
+        ).fetchone()["id"]
+    )
+    conn.execute("UPDATE instrument SET price_source = 'yfinance' WHERE id = ?", (inst_id,))
+    conn.execute("DELETE FROM price WHERE instrument_id = ?", (inst_id,))
+    conn.execute(
+        "INSERT INTO price (instrument_id, date, close, currency, source, fetched_at) "
+        "VALUES (?, '2026-06-10', '100.00', 'EUR', 'yfinance', '2026-06-10T18:00:00Z')",
+        (inst_id,),
+    )
+    conn.commit()
+
+    # 1. No material diff (100.00 -> 100.10 = 0.1% <= 0.5%) -> single 15-day fetch, no backfill
+    stub_ok = _StubProvider(
+        {date(2026, 6, 10): Decimal("100.10"), date(2026, 6, 11): Decimal("101.00")}
+    )
+    prices.fetch_all(
+        conn,
+        end=date(2026, 6, 11),
+        incremental=True,
+        only=[inst_id],
+        providers={"yfinance": stub_ok},
+        allow_manual_fallback=False,
+    )
+    assert len(stub_ok.calls) == 1
+    assert stub_ok.calls[0] == (date(2026, 6, 10) - timedelta(days=15), date(2026, 6, 11))
+
+    # 2. Material diff (2:1 split: 100.00 -> 50.00) -> triggers 5-year backfill and replaces old close
+    stub_split = _StubProvider(
+        {
+            date(2021, 6, 15): Decimal("25.00"),
+            date(2026, 6, 10): Decimal("50.00"),
+            date(2026, 6, 11): Decimal("50.50"),
+            date(2026, 6, 12): Decimal("51.00"),
+        }
+    )
+    prices.fetch_all(
+        conn,
+        end=date(2026, 6, 12),
+        incremental=True,
+        only=[inst_id],
+        providers={"yfinance": stub_split},
+        allow_manual_fallback=False,
+    )
+    assert len(stub_split.calls) == 2
+    assert stub_split.calls[1][0] <= date(2026, 6, 12) - timedelta(days=365 * 5)
+    row_split = conn.execute(
+        "SELECT close FROM price WHERE instrument_id = ? AND date = '2026-06-10'",
+        (inst_id,),
+    ).fetchone()
+    assert Decimal(str(row_split["close"])) == Decimal("50.00")
+    conn.close()

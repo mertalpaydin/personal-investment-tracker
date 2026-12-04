@@ -586,6 +586,10 @@ class OnvistaProvider:
         try:
             text = self._fetch(url)
         except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                raise RateLimited(
+                    f"{instrument.import_key}: onvista search rate-limited (HTTP 429)"
+                ) from exc
             raise ProviderUnavailable(
                 f"{instrument.import_key}: onvista search returned HTTP {exc.code}. "
                 f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -674,6 +678,10 @@ class OnvistaProvider:
             try:
                 text = self._fetch(url)
             except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    raise RateLimited(
+                        f"{instrument.import_key}: onvista snapshot rate-limited (HTTP 429)"
+                    ) from exc
                 raise ProviderUnavailable(
                     f"{instrument.import_key}: onvista snapshot returned HTTP {exc.code}. "
                     f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -797,6 +805,10 @@ class OnvistaProvider:
             try:
                 text = self._fetch(f"{base}?{query}")
             except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    raise RateLimited(
+                        f"{instrument.import_key}: onvista eod_history rate-limited (HTTP 429)"
+                    ) from exc
                 raise ProviderUnavailable(
                     f"{instrument.import_key}: onvista eod_history returned HTTP {exc.code}. "
                     f"Use data/prices_manual/{instrument.import_key}.csv instead."

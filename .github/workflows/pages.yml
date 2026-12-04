@@ -87,7 +87,7 @@ jobs:
           uv run python publish.py --decrypt-vault vault.enc --db data/portfolio.db
           rm -f vault.enc
           uv run pt fetch-fx || echo "::warning::FX fetch encountered a transient issue; continuing with stored rates."
-          uv run pt fetch-prices || echo "::warning::Price fetch encountered a transient issue; continuing with stored prices."
+          uv run pt fetch-prices --incremental || echo "::warning::Price fetch encountered a transient issue; continuing with stored prices."
           uv run pt rebuild
           uv run python publish.py --daily-stamp "${{ steps.vault.outputs.market_day }}"
 
