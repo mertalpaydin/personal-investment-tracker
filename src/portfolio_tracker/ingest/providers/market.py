@@ -187,10 +187,12 @@ class YFinanceProvider:
             ) from exc
 
         try:
+            # yfinance's ``end`` parameter is exclusive, so request end + 1 day
+            # and filter to ``<= end`` below to include the final trading day.
             frame = yfinance.download(
                 symbol,
                 start=start.isoformat(),
-                end=end.isoformat(),
+                end=(end + timedelta(days=1)).isoformat(),
                 interval="1wk" if weekly else "1d",
                 auto_adjust=False,
                 progress=False,
@@ -230,13 +232,16 @@ class YFinanceProvider:
 
         observations: list[PriceObservation] = []
         for stamp, row in frame.iterrows():
+            obs_date = stamp.date()
+            if obs_date > end:
+                continue
             close = row.get("Close")
             if close is None or close != close:  # NaN: market shut, or not yet settled
                 continue
             adjusted = row.get("Adj Close")
             observations.append(
                 PriceObservation(
-                    on=stamp.date(),
+                    on=obs_date,
                     close=Decimal(str(round(float(close), 6))),
                     total_return_close=(
                         Decimal(str(round(float(adjusted), 6)))
@@ -586,10 +591,6 @@ class OnvistaProvider:
         try:
             text = self._fetch(url)
         except urllib.error.HTTPError as exc:
-            if exc.code == 429:
-                raise RateLimited(
-                    f"{instrument.import_key}: onvista search rate-limited (HTTP 429)"
-                ) from exc
             raise ProviderUnavailable(
                 f"{instrument.import_key}: onvista search returned HTTP {exc.code}. "
                 f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -678,10 +679,6 @@ class OnvistaProvider:
             try:
                 text = self._fetch(url)
             except urllib.error.HTTPError as exc:
-                if exc.code == 429:
-                    raise RateLimited(
-                        f"{instrument.import_key}: onvista snapshot rate-limited (HTTP 429)"
-                    ) from exc
                 raise ProviderUnavailable(
                     f"{instrument.import_key}: onvista snapshot returned HTTP {exc.code}. "
                     f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -707,6 +704,7 @@ class OnvistaProvider:
             expected = (
                 (instrument.price_symbol or instrument.import_key)
                 .removesuffix(".DE")
+                .removesuffix(".F")
                 .strip()
                 .upper()
             )
@@ -805,10 +803,6 @@ class OnvistaProvider:
             try:
                 text = self._fetch(f"{base}?{query}")
             except urllib.error.HTTPError as exc:
-                if exc.code == 429:
-                    raise RateLimited(
-                        f"{instrument.import_key}: onvista eod_history rate-limited (HTTP 429)"
-                    ) from exc
                 raise ProviderUnavailable(
                     f"{instrument.import_key}: onvista eod_history returned HTTP {exc.code}. "
                     f"Use data/prices_manual/{instrument.import_key}.csv instead."
