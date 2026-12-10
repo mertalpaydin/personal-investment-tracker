@@ -134,6 +134,27 @@ def test_the_daily_update_proposes_income_and_books_nothing(tmp_path: Path) -> N
     conn.close()
 
 
+def test_a_sold_out_holding_does_not_propose_a_later_dividend(
+    db: sqlite3.Connection,
+) -> None:
+    """Selling all shares before an ex-date must not propose a dividend."""
+    db.execute(
+        "INSERT INTO transaction_ (account_id, instrument_id, type, trade_date, quantity, "
+        "currency, price_per_unit_local, gross_amount_local, fx_rate, gross_amount_eur, "
+        "flow_class) VALUES (1, 1, 'SELL', '2026-09-07', '38.5685', 'EUR', '160', "
+        "'6170.96', '1', '6170.96', 'INVESTMENT')"
+    )
+    db.commit()
+
+    def december_dividend(symbol: str) -> list[tuple[date, Decimal]]:
+        return [(date(2026, 12, 7), Decimal("0.202312"))]
+
+    report = dividends.propose(db, since=date(2026, 11, 1), fetcher=december_dividend)
+    assert report.proposed == 0
+    assert report.skipped_no_holding == 1
+    assert pending(db) == 0
+
+
 def test_a_second_update_does_not_duplicate_the_proposals(tmp_path: Path) -> None:
     path = tmp_path / "portfolio.db"
     conn = connect(path)

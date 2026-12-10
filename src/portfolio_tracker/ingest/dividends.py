@@ -81,13 +81,32 @@ def _yfinance_dividends(symbol: str) -> list[tuple[date, Decimal]]:  # pragma: n
 
 
 def quantity_on(conn: sqlite3.Connection, instrument_id: int, when: date) -> Decimal:
-    """Units held on a date, from the daily position series."""
-    row = conn.execute(
-        "SELECT quantity FROM position_daily WHERE instrument_id = ? AND date <= ? "
-        "ORDER BY date DESC LIMIT 1",
+    """Units held on a date, computed from the ledger transactions.
+
+    Reading ``position_daily`` with ``date <= when`` is wrong for closed
+    positions: once a holding is sold out, ``position_daily`` stops recording
+    rows for it, so a later ex-date falls back to the last open day and
+    falsely treats the sold shares as still held.
+    """
+    rows = conn.execute(
+        """
+        SELECT type, quantity
+        FROM transaction_
+        WHERE instrument_id = ?
+          AND trade_date <= ?
+          AND type IN ('BUY', 'TRANSFER_IN', 'SELL', 'TRANSFER_OUT')
+          AND quantity IS NOT NULL
+        """,
         (instrument_id, when.isoformat()),
-    ).fetchone()
-    return Decimal(str(row["quantity"])) if row else ZERO
+    ).fetchall()
+    held = ZERO
+    for row in rows:
+        qty = Decimal(str(row["quantity"]))
+        if row["type"] in ("BUY", "TRANSFER_IN"):
+            held += qty
+        else:
+            held -= qty
+    return held if held > ZERO else ZERO
 
 
 def discover(
