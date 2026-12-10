@@ -99,6 +99,35 @@ def _git_config_value(key: str, default: str) -> str:
     return val if out.returncode == 0 and val else default
 
 
+def _existing_daily_stamp(branch: str = "gh-pages") -> str | None:
+    """Read ``last_daily_run.txt`` from ``origin/<branch>`` so local publishes preserve it."""
+    try:
+        fetch = subprocess.run(
+            ["git", "fetch", "origin", f"{branch}:refs/remotes/origin/{branch}", "--force"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if fetch.returncode != 0:
+            return None
+        show = subprocess.run(
+            ["git", "show", f"origin/{branch}:last_daily_run.txt"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if show.returncode != 0:
+        return None
+    val = show.stdout.strip()
+    return val or None
+
+
 def _push_gh_pages(dist_dir: Path, branch: str = "gh-pages") -> None:
     """Commit the contents of ``dist_dir`` to ``gh-pages`` and push."""
     from datetime import UTC, datetime
@@ -297,9 +326,10 @@ def main(argv: list[str] | None = None) -> int:
     size_kb = snap_path.stat().st_size / 1024
     print(f"Created {snap_path.relative_to(REPO_ROOT)} ({size_kb:.1f} KB)")
 
-    if args.daily_stamp:
+    stamp_value = args.daily_stamp.strip() if args.daily_stamp else _existing_daily_stamp()
+    if stamp_value:
         stamp_file = args.out / "last_daily_run.txt"
-        stamp_file.write_text(f"{args.daily_stamp.strip()}\n", encoding="utf-8")
+        stamp_file.write_text(f"{stamp_value}\n", encoding="utf-8")
 
     if args.build_only:
         print(f"Static site ready in {args.out}")
