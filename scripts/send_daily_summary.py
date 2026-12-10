@@ -75,6 +75,7 @@ KNOWN_HOLDING_NAMES: dict[str, str] = {
     "NQSE": "iShares Nasdaq 100",
     "AFS": "Ak Portföy Sağlık",
     "AFT": "Ak Portföy Teknoloji",
+    "AFV": "Ak Portföy Avrupa",
     "TTA": "İş Portföy Altın",
     "2B70.DE": "iShares US Biotech",
     "SEC0": "iShares Semiconductors",
