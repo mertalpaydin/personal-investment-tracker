@@ -637,3 +637,289 @@ def test_what_is_owned_is_fetched_daily_and_the_rest_weekly(
     )
     assert True in provider.weekly_asked, "the watched one was asked for weekly"
     assert False in provider.weekly_asked, "the owned one was not"
+
+
+def test_priority_order_holdings_then_watchlist_then_etfs_then_stocks(
+    db: sqlite3.Connection,
+) -> None:
+    """Updates must run in strict priority order: holdings -> watchlist -> ETFs -> stocks."""
+    # id=1 is already OWNED ('AAA')
+    db.execute(
+        "INSERT INTO instrument (import_key, name, asset_class, currency, "
+        "price_source, price_symbol, status) VALUES "
+        "('Z_STOCK', 'Stock Z', 'STOCK', 'EUR', 'onvista', 'Z.DE', 'UNIVERSE'),"
+        "('A_ETF', 'ETF A', 'ETF', 'EUR', 'onvista', 'A.DE', 'UNIVERSE'),"
+        "('W_WATCH', 'Watch W', 'STOCK', 'EUR', 'onvista', 'W.DE', 'WATCH'),"
+        "('B_FUND', 'Fund B', 'FUND', 'EUR', 'onvista', 'B.DE', 'UNIVERSE')"
+    )
+    db.commit()
+
+    ordered = [i.import_key for i in prices.priced_instruments(db)]
+    assert ordered == ["AAA", "W_WATCH", "A_ETF", "B_FUND", "Z_STOCK"]
+
+
+def test_provider_pacing_sleeps_between_consecutive_calls(db: sqlite3.Connection) -> None:
+    """Consecutive calls to the same external provider pause to avoid HTTP 429."""
+    db.execute(
+        "UPDATE instrument SET price_source = 'onvista', price_symbol = 'AAA.DE' WHERE id = 1"
+    )
+    db.execute(
+        "INSERT INTO instrument (import_key, name, asset_class, currency, "
+        "price_source, price_symbol, status) VALUES "
+        "('BBB', 'Fund B', 'ETF', 'EUR', 'onvista', 'BBB.DE', 'WATCH')"
+    )
+    db.commit()
+
+    class _OkOnvista:
+        name = "onvista"
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            return [PriceObservation(on=date(2026, 8, 3), close=Decimal("10"))]
+
+    slept: list[float] = []
+    prices.run_fetch(
+        db,
+        end=date(2026, 8, 4),
+        start=date(2026, 8, 1),
+        providers={"onvista": _OkOnvista()},
+        allow_manual_fallback=False,
+        sleeper=slept.append,
+    )
+    # No sleep before the 1st call; one pace sleep before the 2nd call.
+    assert slept == [prices.PROVIDER_PACE_SECONDS["onvista"]]
+
+
+def test_rate_limited_primary_cools_down_and_routes_to_fallback(db: sqlite3.Connection) -> None:
+    """When onvista hits HTTP 429, it cools down and routes to yfinance without hammering."""
+    db.execute(
+        "UPDATE instrument SET price_source = 'onvista', price_symbol = 'AAA.DE' WHERE id = 1"
+    )
+    db.execute(
+        "INSERT INTO instrument (import_key, name, asset_class, currency, "
+        "price_source, price_symbol, status) VALUES "
+        "('BBB', 'Fund B', 'ETF', 'EUR', 'onvista', 'BBB.DE', 'WATCH')"
+    )
+    db.commit()
+
+    class _Always429Onvista:
+        name = "onvista"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            self.calls += 1
+            raise RateLimited("HTTP 429")
+
+    class _OkYFinance:
+        name = "yfinance"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            self.calls += 1
+            return [PriceObservation(on=date(2026, 8, 3), close=Decimal("10"))]
+
+    onvista = _Always429Onvista()
+    yf = _OkYFinance()
+    now = [100.0]
+
+    run = prices.run_fetch(
+        db,
+        end=date(2026, 8, 4),
+        start=date(2026, 8, 1),
+        providers={"onvista": onvista, "yfinance": yf},
+        allow_manual_fallback=False,
+        sleeper=lambda _: None,
+        clock=lambda: now[0],
+    )
+    assert run.stopped_early is False
+    # Instrument 1 retried onvista RATE_LIMIT_RETRIES times, tripped cooldown, then fell back.
+    # Instrument 2 skipped onvista completely while in cooldown and went straight to yfinance.
+    assert onvista.calls == prices.RATE_LIMIT_RETRIES
+    assert yf.calls == 2
+    assert all(c.error is None for c in run.coverage)
+    assert run.written == 2
+
+
+def test_onvista_http_429_raises_rate_limited() -> None:
+    import urllib.error
+    from email.message import Message
+
+    from portfolio_tracker.ingest.providers.market import OnvistaProvider
+
+    def fake_429(url: str) -> str:
+        raise urllib.error.HTTPError(url, 429, "Too Many Requests", Message(), None)
+
+    provider = OnvistaProvider(fetcher=fake_429)
+    with pytest.raises(RateLimited, match="429"):
+        provider.fetch(
+            ref(import_key="AAA", price_source="onvista", price_symbol="AAA.DE"),
+            date(2026, 8, 1),
+            date(2026, 8, 4),
+        )
+
+
+# ---------------------------------------------------------------------------
+# JustETF & ExtraETF -- European ETF fallback providers
+# ---------------------------------------------------------------------------
+
+
+def test_justetf_parses_and_filters_weekends() -> None:
+    from portfolio_tracker.ingest.providers.market import JustETFProvider
+
+    payload = json.dumps(
+        {
+            "series": [
+                {"date": "2026-08-07", "value": {"raw": 10.5}},  # Friday
+                {"date": "2026-08-08", "value": {"raw": 10.5}},  # Saturday (carried forward)
+                {"date": "2026-08-09", "value": {"raw": 10.5}},  # Sunday (carried forward)
+                {"date": "2026-08-10", "value": {"raw": 10.7}},  # Monday
+            ]
+        }
+    )
+    provider = JustETFProvider(fetcher=lambda _url: payload)
+    obs = provider.fetch(
+        ref(
+            import_key="AYEG.DE",
+            price_source="justetf",
+            trading_calendar="XETRA",
+            isin="IE00BKPSFC54",
+        ),
+        date(2026, 8, 7),
+        date(2026, 8, 10),
+    )
+    assert [(o.on, o.close) for o in obs] == [
+        (date(2026, 8, 7), Decimal("10.5")),
+        (date(2026, 8, 10), Decimal("10.7")),
+    ]
+
+
+def test_extraetf_parses_and_rejects_currency_mismatch() -> None:
+    from portfolio_tracker.ingest.providers.market import ExtraETFProvider
+
+    ok_payload = json.dumps(
+        {
+            "results": {
+                "currency": "EUR",
+                "price": [
+                    {"date": "2026-08-07", "value": 11.1},
+                    {"date": "2026-08-08", "value": 11.1},  # Saturday
+                    {"date": "2026-08-10", "value": 11.24},
+                ],
+            }
+        }
+    )
+    provider = ExtraETFProvider(fetcher=lambda _url: ok_payload)
+    obs = provider.fetch(
+        ref(
+            import_key="AYEG.DE",
+            price_source="extraetf",
+            trading_calendar="XETRA",
+            isin="IE00BKPSFC54",
+        ),
+        date(2026, 8, 7),
+        date(2026, 8, 10),
+    )
+    assert [(o.on, o.close) for o in obs] == [
+        (date(2026, 8, 7), Decimal("11.1")),
+        (date(2026, 8, 10), Decimal("11.24")),
+    ]
+
+    bad_ccy = json.dumps(
+        {"results": {"currency": "USD", "price": [{"date": "2026-08-07", "value": 11.1}]}}
+    )
+    with pytest.raises(ProviderUnavailable, match="currency"):
+        ExtraETFProvider.parse(bad_ccy, "AYEG.DE", "EUR")
+
+
+def test_fallback_chain_uses_justetf_then_extraetf_tail_without_yfinance(
+    db: sqlite3.Connection,
+) -> None:
+    """When onvista fails, JustETF recovers the bulk and ExtraETF fills any lagging tail."""
+    db.execute(
+        "UPDATE instrument SET price_source = 'onvista', price_symbol = 'AAA.DE', "
+        "isin = 'IE00BKPSFC54' WHERE id = 1"
+    )
+    db.commit()
+
+    class _DeadOnvista:
+        name = "onvista"
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            raise ProviderUnavailable("HTTP 429")
+
+    class _LaggingJustETF:
+        name = "justetf"
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            return [PriceObservation(on=date(2026, 8, 3), close=Decimal("10.1"))]
+
+    class _FreshExtraETF:
+        name = "extraetf"
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            return [PriceObservation(on=date(2026, 8, 4), close=Decimal("10.2"))]
+
+    class _FailIfCalledYFinance:
+        name = "yfinance"
+        calls = 0
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            self.calls += 1
+            raise AssertionError("yfinance should not be called when justetf+extraetf succeeded")
+
+    yf = _FailIfCalledYFinance()
+    run = prices.run_fetch(
+        db,
+        end=date(2026, 8, 4),
+        start=date(2026, 8, 3),
+        providers={
+            "onvista": _DeadOnvista(),
+            "justetf": _LaggingJustETF(),
+            "extraetf": _FreshExtraETF(),
+            "yfinance": yf,
+        },
+        allow_manual_fallback=False,
+        sleeper=lambda _: None,
+    )
+    assert run.coverage[0].error is None
+    assert run.coverage[0].source == "justetf+extraetf"
+    assert run.written == 2
+    assert yf.calls == 0

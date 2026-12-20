@@ -53,6 +53,13 @@ class HoldingMove:
 
 
 @dataclass(frozen=True)
+class StaleTicker:
+    import_key: str
+    last_date: str | None
+    days_behind: int | None
+
+
+@dataclass(frozen=True)
 class DailySummary:
     as_of: date
     total_value_eur: float
@@ -62,6 +69,9 @@ class DailySummary:
     dashboard_url: str
     winners: list[HoldingMove]
     losers: list[HoldingMove]
+    stale_holdings: list[StaleTicker]
+    stale_watchlist: list[StaleTicker]
+    stale_other: list[StaleTicker]
 
 
 KNOWN_HOLDING_NAMES: dict[str, str] = {
@@ -222,6 +232,49 @@ def compute_summary(
     winners.sort(key=lambda x: -(x.gain_eur or 0.0))
     losers.sort(key=lambda x: x.gain_eur or 0.0)
 
+    # Stale price audit (> 3 calendar days behind valuation date)
+    held_ids = {
+        int(r[0])
+        for r in conn.execute(
+            """
+            SELECT DISTINCT p.instrument_id
+            FROM position_daily p
+            JOIN account a ON a.id = p.account_id
+            WHERE a.person_id = ? AND p.date = ? AND p.quantity > 0
+            """,
+            (person_id, w_1d.end.isoformat()),
+        ).fetchall()
+    }
+    stale_holdings: list[StaleTicker] = []
+    stale_watchlist: list[StaleTicker] = []
+    stale_other: list[StaleTicker] = []
+    stale_rows = conn.execute(
+        """
+        SELECT i.id, i.import_key, i.status, MAX(p.date) AS last_date
+        FROM instrument i
+        LEFT JOIN price p ON p.instrument_id = i.id AND p.date <= ?
+        WHERE i.is_cash_proxy = 0 AND i.asset_class IN ('ETF', 'STOCK', 'FUND')
+        GROUP BY i.id
+        ORDER BY i.import_key
+        """,
+        (w_1d.end.isoformat(),),
+    ).fetchall()
+    for r in stale_rows:
+        ld_str = str(r["last_date"]) if r["last_date"] else None
+        days_behind = (w_1d.end - date.fromisoformat(ld_str)).days if ld_str else None
+        if days_behind is None or days_behind > 3:
+            item = StaleTicker(
+                import_key=str(r["import_key"]),
+                last_date=ld_str,
+                days_behind=days_behind,
+            )
+            if int(r["id"]) in held_ids:
+                stale_holdings.append(item)
+            elif str(r["status"] or "") == "WATCH":
+                stale_watchlist.append(item)
+            else:
+                stale_other.append(item)
+
     return DailySummary(
         as_of=w_1d.end,
         total_value_eur=float(closing_val),
@@ -232,6 +285,9 @@ def compute_summary(
         or "https://mertalpaydin.github.io/personal-investment-tracker/",
         winners=winners,
         losers=losers,
+        stale_holdings=stale_holdings,
+        stale_watchlist=stale_watchlist,
+        stale_other=stale_other,
     )
 
 
@@ -306,6 +362,16 @@ def build_text_email(s: DailySummary) -> str:
             val = f"EUR {h.value_eur:,.2f}"
             lines.append(f"{h.name:<24} | {twr:>8} | {gain:>14} | {val:>13}")
 
+    for label, items in (
+        ("RED WARNING - Stale Holdings", s.stale_holdings),
+        ("ORANGE WARNING - Stale Watchlist", s.stale_watchlist),
+        ("YELLOW WARNING - Stale Other Tickers", s.stale_other),
+    ):
+        if items:
+            preview = ", ".join(f"{t.import_key} ({t.last_date or 'N/A'})" for t in items[:12])
+            extra = f" ... +{len(items) - 12} more" if len(items) > 12 else ""
+            lines.extend(["", f"{label} ({len(items)}): {preview}{extra}"])
+
     lines.extend(
         [
             "",
@@ -356,6 +422,29 @@ def _render_movers_html(title: str, movers: list[HoldingMove], is_winners: bool)
     )
 
 
+def _render_stale_warning_html(
+    title: str,
+    items: list[StaleTicker],
+    *,
+    bg: str,
+    border: str,
+    fg: str,
+    max_shown: int = 15,
+) -> str:
+    if not items:
+        return ""
+    shown = ", ".join(
+        f"<strong>{t.import_key}</strong> ({t.last_date or 'N/A'})" for t in items[:max_shown]
+    )
+    extra = f" &hellip; and {len(items) - max_shown} more" if len(items) > max_shown else ""
+    return (
+        f"<div style='margin: 0 0 10px; padding: 12px 14px; background-color: {bg}; "
+        f"border-left: 4px solid {border}; border-radius: 6px; font-size: 13px; color: {fg};'>"
+        f"<div style='font-weight: 700; margin-bottom: 4px;'>{title} ({len(items)})</div>"
+        f"<div>{shown}{extra}</div></div>"
+    )
+
+
 def build_html_email(s: DailySummary) -> str:
     """Modern, responsive HTML email styled to match the tracker theme."""
     as_of_str = s.as_of.strftime("%d %B %Y")
@@ -391,6 +480,33 @@ def build_html_email(s: DailySummary) -> str:
     rows_html = "\n".join(table_rows)
     winners_html = _render_movers_html(f"Winners ({len(s.winners)})", s.winners, is_winners=True)
     losers_html = _render_movers_html(f"Losers ({len(s.losers)})", s.losers, is_winners=False)
+
+    stale_html = (
+        _render_stale_warning_html(
+            "Stale Holdings (No Recent Price Update)",
+            s.stale_holdings,
+            bg="#fef2f2",
+            border="#dc2626",
+            fg="#991b1b",
+        )
+        + _render_stale_warning_html(
+            "Stale Watchlist Tickers",
+            s.stale_watchlist,
+            bg="#fff7ed",
+            border="#ea580c",
+            fg="#9a3412",
+        )
+        + _render_stale_warning_html(
+            "Stale Universe / Other Tickers",
+            s.stale_other,
+            bg="#fefce8",
+            border="#ca8a04",
+            fg="#854d0e",
+        )
+    )
+    stale_block = (
+        f"<tr><td style='padding: 0 24px 8px;'>{stale_html}</td></tr>" if stale_html else ""
+    )
 
     return (
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
@@ -432,6 +548,7 @@ def build_html_email(s: DailySummary) -> str:
         f"<div style='font-size: 13px; font-weight: 700; color: {move_color}; margin-top: 2px;'>"
         f"{twr_1d_str}</div></td></tr></table></td></tr>"
         "<!-- Table -->"
+        f"{stale_block}"
         "<tr><td style='padding: 12px 24px 20px;'>"
         "<h3 style='margin: 8px 0 12px; font-size: 14px; font-weight: 700; text-transform: uppercase; "
         "letter-spacing: 0.05em; color: #475569;'>Performance Overview</h3>"

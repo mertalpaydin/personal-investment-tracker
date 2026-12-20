@@ -26,7 +26,9 @@ from portfolio_tracker.ingest.providers.base import (
 )
 from portfolio_tracker.ingest.providers.manual import ManualProvider
 from portfolio_tracker.ingest.providers.market import (
+    ExtraETFProvider,
     FintablesProvider,
+    JustETFProvider,
     OnvistaProvider,
     SyntheticProvider,
     TefasProvider,
@@ -52,12 +54,14 @@ REFETCH_OVERLAP_DAYS = 15
 MATERIAL_DIFF_TOLERANCE = Decimal("0.005")
 
 
-#: When the primary source for an instrument fails with `ProviderUnavailable`
-#: (not `RateLimited`), the run tries this one before giving up on it. Yahoo
-#: is unreliable for Xetra ETFs, which is why onvista is primary now, but it
-#: is a public undocumented endpoint too -- one that stops answering should
-#: not leave an instrument unpriced when the very feed it replaced still works.
-FALLBACK_PROVIDER: dict[str, str] = {"onvista": "yfinance"}
+#: Ordered fallback chains when a primary provider fails with
+#: `ProviderUnavailable` or enters HTTP 429 cooldown.
+#: For European ETFs on onvista: try JustETF and ExtraETF (both ISIN-indexed,
+#: native EUR) before falling back to Yahoo Finance (needed for stocks and
+#: non-UCITS instruments).
+FALLBACK_PROVIDERS: dict[str, tuple[str, ...]] = {
+    "onvista": ("justetf", "extraetf", "yfinance"),
+}
 
 
 def default_providers(conn: sqlite3.Connection | None = None) -> dict[str, PriceProvider]:
@@ -75,6 +79,8 @@ def default_providers(conn: sqlite3.Connection | None = None) -> dict[str, Price
         "onvista": OnvistaProvider(
             notation_cache=NotationCache(conn) if conn is not None else None
         ),
+        "justetf": JustETFProvider(),
+        "extraetf": ExtraETFProvider(),
         "synthetic": SyntheticProvider(),
         "manual": ManualProvider(),
     }
@@ -103,7 +109,17 @@ def priced_instruments(
                i.price_symbol, i.trading_calendar, i.status, i.isin
         FROM instrument i
         WHERE EXISTS (SELECT 1 FROM transaction_ t WHERE t.instrument_id = i.id){clause}
-        ORDER BY CASE WHEN i.status = 'OWNED' THEN 0 ELSE 1 END, i.import_key
+        ORDER BY
+            CASE
+                WHEN i.status = 'OWNED'
+                    OR EXISTS (SELECT 1 FROM transaction_ t WHERE t.instrument_id = i.id)
+                THEN 0
+                WHEN i.status = 'WATCH' THEN 1
+                WHEN i.asset_class IN ('ETF', 'FUND') THEN 2
+                WHEN i.asset_class = 'STOCK' THEN 3
+                ELSE 4
+            END,
+            i.import_key
         """,
         watched,
     ).fetchall()
@@ -328,6 +344,26 @@ def window_for(
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_BACKOFF_SECONDS = 5.0
 
+#: Minimum pause between consecutive requests to the same external provider.
+#: Prevents blasting 700+ back-to-back calls and triggering HTTP 429 bans.
+PROVIDER_PACE_SECONDS: dict[str, float] = {
+    "onvista": 0.35,
+    "justetf": 0.30,
+    "extraetf": 0.35,
+    "yfinance": 0.25,
+    "tefas": 0.5,
+    "fintables": 0.5,
+}
+
+#: Cooldown duration (seconds) after a provider with a fallback exhausts its
+#: HTTP 429 retries. While cooling down, instruments route directly to the
+#: fallback provider without hammering the throttled source.
+PROVIDER_COOLDOWN_SECONDS = 60.0
+
+#: After this many consecutive cooldown trips in a single run, stop probing
+#: the rate-limited provider for the rest of the run and use its fallback.
+PROVIDER_MAX_COOLDOWN_TRIPS = 2
+
 
 @dataclass
 class FetchRun:
@@ -413,6 +449,20 @@ def _fetch_with_backoff(
     return []  # unreachable; the loop either returns or raises
 
 
+def _pace_provider(
+    provider_name: str,
+    provider_calls: dict[str, int],
+    sleeper: Callable[[float], None],
+) -> None:
+    """Sleep briefly between consecutive calls to the same external provider."""
+    count = provider_calls.get(provider_name, 0)
+    if count > 0:
+        pause = PROVIDER_PACE_SECONDS.get(provider_name, 0.0)
+        if pause > 0:
+            sleeper(pause)
+    provider_calls[provider_name] = count + 1
+
+
 def run_fetch(
     conn: sqlite3.Connection,
     *,
@@ -424,6 +474,7 @@ def run_fetch(
     only: list[int] | None = None,
     weekly_for_watched: bool = False,
     sleeper: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> FetchRun:
     """Fetch prices, and report whether throttling cut the run short.
 
@@ -436,6 +487,9 @@ def run_fetch(
     manual = registry.get("manual")
     run = FetchRun()
     results = run.coverage
+    provider_calls: dict[str, int] = {}
+    cooldown_until: dict[str, float] = {}
+    cooldown_trips: dict[str, int] = {}
 
     queue = [i for i in priced_instruments(conn) if only is None or i.instrument_id in only]
     for position, instrument in enumerate(queue):
@@ -457,81 +511,153 @@ def run_fetch(
         if provider is None:
             error = f"no provider registered for source {instrument.price_source!r}"
         else:
-            try:
-                observations = _fetch_with_backoff(
-                    provider, instrument, window_start, end, weekly=weekly, sleeper=sleeper
-                )
-                if (
-                    incremental
-                    and start is None
-                    and _has_material_diff(conn, instrument.instrument_id, observations)
-                ):
-                    backfill_start = min(
-                        window_for(conn, instrument, end=end, incremental=False),
-                        end - timedelta(days=365 * WATCHLIST_BACKFILL_YEARS),
-                    )
-                    backfill_obs = _fetch_with_backoff(
-                        provider, instrument, backfill_start, end, weekly=weekly, sleeper=sleeper
-                    )
-                    if backfill_obs:
-                        conn.execute(
-                            "DELETE FROM price WHERE instrument_id = ? "
-                            "AND source <> 'manual' AND date BETWEEN ? AND ?",
-                            (
-                                instrument.instrument_id,
-                                backfill_start.isoformat(),
-                                end.isoformat(),
-                            ),
-                        )
-                        observations = backfill_obs
-                        note = (
-                            f"[material price diff in last {REFETCH_OVERLAP_DAYS}d; "
-                            f"backfilled from {backfill_start}]"
-                        )
-                added_any += store(conn, instrument, observations, provider.name)
-                used = provider.name
-            except RateLimited as exc:
-                # Stop the whole run rather than work through the rest. Being
-                # throttled means the next request is more likely to fail than
-                # the last, and continuing turns a pause into a block. What is
-                # already stored stays stored, and `incremental` picks up here.
-                conn.commit()
-                run.stopped_early = True
-                run.reason = str(exc)
-                run.remaining = len(queue) - position
-                return run
-            except ProviderUnavailable as exc:
-                error = str(exc)
+            fallbacks = [
+                registry[name]
+                for name in FALLBACK_PROVIDERS.get(provider.name, ())
+                if name in registry and registry[name] is not provider
+            ]
+            has_fallback = bool(fallbacks)
 
-            # A source with a registered fallback (currently onvista ->
-            # yfinance) gets one try at it before the instrument is reported
-            # as failed. onvista is a public, undocumented endpoint too --
-            # one that stops answering should not leave an instrument unpriced
-            # when the feed it replaced still works.
-            fallback_name = FALLBACK_PROVIDER.get(provider.name)
-            fallback = registry.get(fallback_name) if fallback_name else None
-            if error is not None and fallback is not None and fallback is not provider:
+            in_cooldown = False
+            if has_fallback:
+                trips = cooldown_trips.get(provider.name, 0)
+                if trips >= PROVIDER_MAX_COOLDOWN_TRIPS:
+                    in_cooldown = True
+                    error = f"{provider.name} tripped rate-limit circuit breaker"
+                elif clock() < cooldown_until.get(provider.name, 0.0):
+                    in_cooldown = True
+                    error = f"{provider.name} in cooldown after HTTP 429"
+
+            if not in_cooldown:
                 try:
-                    fallback_observations = _fetch_with_backoff(
-                        fallback, instrument, window_start, end, weekly=weekly, sleeper=sleeper
+                    _pace_provider(provider.name, provider_calls, sleeper)
+                    observations = _fetch_with_backoff(
+                        provider, instrument, window_start, end, weekly=weekly, sleeper=sleeper
                     )
+                    if (
+                        incremental
+                        and start is None
+                        and _has_material_diff(conn, instrument.instrument_id, observations)
+                    ):
+                        backfill_start = min(
+                            window_for(conn, instrument, end=end, incremental=False),
+                            end - timedelta(days=365 * WATCHLIST_BACKFILL_YEARS),
+                        )
+                        _pace_provider(provider.name, provider_calls, sleeper)
+                        backfill_obs = _fetch_with_backoff(
+                            provider,
+                            instrument,
+                            backfill_start,
+                            end,
+                            weekly=weekly,
+                            sleeper=sleeper,
+                        )
+                        if backfill_obs:
+                            conn.execute(
+                                "DELETE FROM price WHERE instrument_id = ? "
+                                "AND source <> 'manual' AND date BETWEEN ? AND ?",
+                                (
+                                    instrument.instrument_id,
+                                    backfill_start.isoformat(),
+                                    end.isoformat(),
+                                ),
+                            )
+                            observations = backfill_obs
+                            note = (
+                                f"[material price diff in last {REFETCH_OVERLAP_DAYS}d; "
+                                f"backfilled from {backfill_start}]"
+                            )
+                    cooldown_trips[provider.name] = 0
+                    cooldown_until.pop(provider.name, None)
+                    added_any += store(conn, instrument, observations, provider.name)
+                    used = provider.name
                 except RateLimited as exc:
-                    conn.commit()
-                    run.stopped_early = True
-                    run.reason = str(exc)
-                    run.remaining = len(queue) - position
-                    return run
-                except ProviderUnavailable as fb_exc:
-                    error = f"{error}  [{fallback.name} fallback also failed: {fb_exc}]"
-                else:
-                    fallback_added = store(conn, instrument, fallback_observations, fallback.name)
-                    added_any += fallback_added
-                    if fallback_added:
-                        used = fallback.name
-                        note = f"[{provider.name} failed: {error}; used {fallback.name}]"
-                        error = None
+                    if has_fallback:
+                        trips = cooldown_trips.get(provider.name, 0) + 1
+                        cooldown_trips[provider.name] = trips
+                        cooldown_until[provider.name] = clock() + (
+                            PROVIDER_COOLDOWN_SECONDS * trips
+                        )
+                        error = str(exc)
                     else:
-                        error = f"{error}  [{fallback.name} fallback returned nothing]"
+                        # Stop the whole run rather than work through the rest. Being
+                        # throttled means the next request is more likely to fail than
+                        # the last, and continuing turns a pause into a block. What is
+                        # already stored stays stored, and `incremental` picks up here.
+                        conn.commit()
+                        run.stopped_early = True
+                        run.reason = str(exc)
+                        run.remaining = len(queue) - position
+                        return run
+                except ProviderUnavailable as exc:
+                    error = str(exc)
+
+            # Walk the registered fallback chain (e.g. onvista -> justetf ->
+            # extraetf -> yfinance) until one source recovers the instrument.
+            if error is not None and fallbacks:
+                primary_error = error
+                fb_errors: list[str] = []
+                recovered = False
+                fb_start = window_start
+                for idx, fallback in enumerate(fallbacks):
+                    has_more = idx < len(fallbacks) - 1
+                    fb_trips = cooldown_trips.get(fallback.name, 0)
+                    if has_more and (
+                        fb_trips >= PROVIDER_MAX_COOLDOWN_TRIPS
+                        or clock() < cooldown_until.get(fallback.name, 0.0)
+                    ):
+                        fb_errors.append(f"[{fallback.name} fallback in cooldown]")
+                        continue
+                    try:
+                        _pace_provider(fallback.name, provider_calls, sleeper)
+                        fallback_observations = _fetch_with_backoff(
+                            fallback,
+                            instrument,
+                            fb_start,
+                            end,
+                            weekly=weekly,
+                            sleeper=sleeper,
+                        )
+                    except RateLimited as exc:
+                        if has_more or recovered:
+                            trips = cooldown_trips.get(fallback.name, 0) + 1
+                            cooldown_trips[fallback.name] = trips
+                            cooldown_until[fallback.name] = clock() + (
+                                PROVIDER_COOLDOWN_SECONDS * trips
+                            )
+                            fb_errors.append(f"[{fallback.name} fallback rate-limited: {exc}]")
+                            continue
+                        conn.commit()
+                        run.stopped_early = True
+                        run.reason = str(exc)
+                        run.remaining = len(queue) - position
+                        return run
+                    except ProviderUnavailable as fb_exc:
+                        fb_errors.append(f"[{fallback.name} fallback also failed: {fb_exc}]")
+                        continue
+                    else:
+                        cooldown_trips[fallback.name] = 0
+                        cooldown_until.pop(fallback.name, None)
+                        fallback_added = store(
+                            conn, instrument, fallback_observations, fallback.name
+                        )
+                        added_any += fallback_added
+                        if fallback_added:
+                            used = fallback.name if not used else f"{used}+{fallback.name}"
+                            note = f"[{provider.name} failed: {primary_error}; used {used}]"
+                            recovered = True
+                            error = None
+                            latest_obs = max(o.on for o in fallback_observations)
+                            # If JustETF lags by 1-2 days behind `end`, let
+                            # ExtraETF fill the remaining tail via INSERT OR IGNORE.
+                            if latest_obs < end and has_more and fallback.name == "justetf":
+                                fb_start = latest_obs + timedelta(days=1)
+                                continue
+                            break
+                        if not recovered:
+                            fb_errors.append(f"[{fallback.name} fallback returned nothing]")
+                if not recovered and fb_errors:
+                    error = f"{primary_error}  {' '.join(fb_errors)}"
 
             # A manual file is a *supplement*, not only a rescue. Some feeds
             # serve only the latest observation, so history has to come from a

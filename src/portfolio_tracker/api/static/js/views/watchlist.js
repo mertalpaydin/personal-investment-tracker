@@ -658,7 +658,20 @@ function catalogueSection(everything) {
       type: "str",
       defaultSort: true,
       defaultDir: "asc",
-      render: (e) => ({ node: el("strong", { text: e.instrument }), cls: "name" }),
+      render: (e) => ({
+        node: el(
+          "span",
+          el("strong", { text: e.instrument }),
+          e.performance?.is_stale
+            ? el("span.tag.warn", {
+                text: "stale",
+                style: "margin-left: 0.35rem;",
+                title: `No price updates since ${f.date(e.performance.last_price_date)}. Metrics withheld as N/A.`,
+              })
+            : null,
+        ),
+        cls: "name",
+      }),
     },
     {
       label: "Risk",
@@ -1218,6 +1231,7 @@ export function comparisonChart(entries, holdings, onCompareChange = null) {
       if (!raw || !raw.length) return;
       const rawMap = new Map(raw.map((pt) => [pt.date, pt.level]));
       const firstRawDate = raw[0].date;
+      const lastRawDate = raw[raw.length - 1].date;
 
       // Initialize with the most recent price on or before axis[0]
       let lastVal = null;
@@ -1228,9 +1242,11 @@ export function comparisonChart(entries, holdings, onCompareChange = null) {
         }
       }
 
-      // Forward fill across axis so weekly and daily lines plot continuously
+      // Forward fill across internal gaps (holidays/weekly series), but NEVER
+      // carry forward past the instrument's last observed price date.
       const filled = axis.map((d) => {
         if (d < firstRawDate && lastVal === null) return null;
+        if (d > lastRawDate) return null;
         const current = rawMap.get(d);
         if (current !== null && current !== undefined && Number.isFinite(current)) {
           lastVal = current;

@@ -152,6 +152,11 @@ def instrument_beta(
     if len(pts) < 10:
         return BetaEstimate(beta=None, r2=None, obs=len(pts), benchmark=bench_key)
 
+    # Withhold Beta/Alpha as N/A if the instrument's price feed is stale relative to the benchmark.
+    bench_latest = max(bench_d.keys()) if bench_d else end
+    if (bench_latest - pts[-1].on).days > performance.MAX_STALE_CALENDAR_DAYS:
+        return BetaEstimate(beta=None, r2=None, obs=0, benchmark=bench_key)
+
     asset_w = _weekly_returns_from_points(pts)
     b, r2, a, n = _ols_beta_r2(bench_w, asset_w, periods_per_year=52.0)
     if n >= MIN_WEEKLY_OBS and b is not None:

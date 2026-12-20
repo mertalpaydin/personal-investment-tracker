@@ -373,6 +373,10 @@ class TefasProvider:
         try:
             text = self._fetch(self.url, payload)
         except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                raise RateLimited(
+                    f"{instrument.import_key}: TEFAS returned HTTP 429 (rate limited)."
+                ) from exc
             raise ProviderUnavailable(
                 f"{instrument.import_key}: TEFAS returned HTTP {exc.code}. "
                 f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -459,6 +463,10 @@ class FintablesProvider:
         try:
             text = self._fetch(self.url_template.format(code=code))
         except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                raise RateLimited(
+                    f"{instrument.import_key}: fintables returned HTTP 429 (rate limited)."
+                ) from exc
             raise ProviderUnavailable(
                 f"{instrument.import_key}: fintables returned HTTP {exc.code} for {code!r}. "
                 f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -591,6 +599,10 @@ class OnvistaProvider:
         try:
             text = self._fetch(url)
         except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                raise RateLimited(
+                    f"{instrument.import_key}: onvista search returned HTTP 429 (rate limited)."
+                ) from exc
             raise ProviderUnavailable(
                 f"{instrument.import_key}: onvista search returned HTTP {exc.code}. "
                 f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -679,6 +691,10 @@ class OnvistaProvider:
             try:
                 text = self._fetch(url)
             except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    raise RateLimited(
+                        f"{instrument.import_key}: onvista snapshot HTTP 429 (rate limited)."
+                    ) from exc
                 raise ProviderUnavailable(
                     f"{instrument.import_key}: onvista snapshot returned HTTP {exc.code}. "
                     f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -803,6 +819,10 @@ class OnvistaProvider:
             try:
                 text = self._fetch(f"{base}?{query}")
             except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    raise RateLimited(
+                        f"{instrument.import_key}: onvista eod_history HTTP 429 (rate limited)."
+                    ) from exc
                 raise ProviderUnavailable(
                     f"{instrument.import_key}: onvista eod_history returned HTTP {exc.code}. "
                     f"Use data/prices_manual/{instrument.import_key}.csv instead."
@@ -834,6 +854,244 @@ def _weekly_sample(observations: list[PriceObservation]) -> list[PriceObservatio
     for obs in sorted(observations, key=lambda o: o.on):
         by_week[obs.on.isocalendar()[:2]] = obs
     return [by_week[key] for key in sorted(by_week)]
+
+
+class JustETFProvider:
+    """European UCITS ETFs, via JustETF's public ISIN-indexed chart endpoint.
+
+    Queries by ISIN in the instrument's own currency (EUR for Xetra ETFs),
+    avoiding Yahoo Finance's broken ``.DE`` ticker mapping and USD/EUR mixups.
+    JustETF carries forward weekend dates; those are filtered out against the
+    instrument's trading calendar so only genuine trading days are stored.
+    """
+
+    name = "justetf"
+    _URL_TEMPLATE = "https://www.justetf.com/api/etfs/{isin}/performance-chart"
+
+    def __init__(self, fetcher: Callable[[str], str] | None = None) -> None:
+        self._fetch = fetcher or self._get
+
+    def supports(self, instrument: InstrumentRef) -> bool:
+        return instrument.price_source == "justetf"
+
+    @staticmethod
+    def _get(url: str) -> str:
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=25) as response:
+            body: bytes = response.read()
+            return body.decode("utf-8")
+
+    @staticmethod
+    def parse(text: str, import_key: str) -> list[PriceObservation]:
+        try:
+            payload: dict[str, Any] = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ProviderUnavailable(
+                f"{import_key}: justetf returned non-JSON; the endpoint may have changed."
+            ) from exc
+        series = payload.get("series")
+        if not isinstance(series, list) or not series:
+            raise ProviderUnavailable(f"{import_key}: justetf returned no series rows.")
+
+        observations: list[PriceObservation] = []
+        for row in series:
+            raw_date = row.get("date")
+            val_obj = row.get("value")
+            raw_val = val_obj.get("raw") if isinstance(val_obj, dict) else val_obj
+            if not raw_date or raw_val in (None, ""):
+                continue
+            try:
+                on = date.fromisoformat(str(raw_date)[:10])
+                close = Decimal(str(raw_val))
+            except (InvalidOperation, ValueError) as exc:
+                raise ProviderUnavailable(f"{import_key}: unparseable justetf row {row!r}") from exc
+            if close <= 0:
+                continue
+            observations.append(PriceObservation(on=on, close=close))
+        if not observations:
+            raise ProviderUnavailable(f"{import_key}: justetf returned no positive prices.")
+        return observations
+
+    def fetch(
+        self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+    ) -> list[PriceObservation]:
+        if not instrument.isin:
+            raise ProviderUnavailable(
+                f"{instrument.import_key}: justetf requires an ISIN (none on file)."
+            )
+        from portfolio_tracker.core.calendars import is_business_day
+
+        query = urllib.parse.urlencode(
+            {
+                "locale": "en",
+                "currency": instrument.currency,
+                "valuesType": "MARKET_VALUE",
+                "reduceData": "false",
+                "includeDividends": "false",
+                "dateFrom": start.isoformat(),
+                "dateTo": end.isoformat(),
+            }
+        )
+        url = f"{self._URL_TEMPLATE.format(isin=instrument.isin)}?{query}"
+        try:
+            text = self._fetch(url)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                raise RateLimited(
+                    f"{instrument.import_key}: justetf returned HTTP 429 (rate limited)."
+                ) from exc
+            raise ProviderUnavailable(
+                f"{instrument.import_key}: justetf returned HTTP {exc.code}."
+            ) from exc
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            reason = getattr(exc, "reason", str(exc))
+            raise ProviderUnavailable(
+                f"{instrument.import_key}: could not reach justetf ({reason})."
+            ) from exc
+
+        parsed = self.parse(text, instrument.import_key)
+        filtered = [
+            o
+            for o in parsed
+            if start <= o.on <= end and is_business_day(o.on, instrument.trading_calendar)
+        ]
+        if not filtered:
+            raise ProviderUnavailable(
+                f"{instrument.import_key}: justetf returned no trading-day prices in "
+                f"[{start}, {end}]."
+            )
+        return _weekly_sample(filtered) if weekly else filtered
+
+
+class ExtraETFProvider:
+    """European UCITS ETFs, via ExtraETF's public ISIN-indexed chart API.
+
+    Independent second European ETF source alongside JustETF. Returns full
+    market-close history in the requested currency and echoes the currency in
+    the payload, which is checked against ``instrument.currency``.
+    """
+
+    name = "extraetf"
+    _URL = "https://extraetf.com/api-v2/chart/"
+
+    def __init__(self, fetcher: Callable[[str], str] | None = None) -> None:
+        self._fetch = fetcher or self._get
+
+    def supports(self, instrument: InstrumentRef) -> bool:
+        return instrument.price_source == "extraetf"
+
+    @staticmethod
+    def _get(url: str) -> str:
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept": "application/json",
+                "Origin": "https://extraetf.com",
+                "Referer": "https://extraetf.com/",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=25) as response:
+            body: bytes = response.read()
+            return body.decode("utf-8")
+
+    @staticmethod
+    def parse(text: str, import_key: str, want_currency: str) -> list[PriceObservation]:
+        try:
+            payload: dict[str, Any] = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ProviderUnavailable(
+                f"{import_key}: extraetf returned non-JSON; the endpoint may have changed."
+            ) from exc
+        results = payload.get("results")
+        if not isinstance(results, dict):
+            raise ProviderUnavailable(f"{import_key}: extraetf returned no results object.")
+        ccy = results.get("currency")
+        if ccy and str(ccy).upper() != want_currency.upper():
+            raise ProviderUnavailable(
+                f"{import_key}: extraetf currency {ccy!r} does not match {want_currency!r}."
+            )
+        series = results.get("price") or results.get("nav")
+        if not isinstance(series, list) or not series:
+            raise ProviderUnavailable(f"{import_key}: extraetf returned no price rows.")
+
+        observations: list[PriceObservation] = []
+        for row in series:
+            raw_date = row.get("date")
+            raw_val = row.get("value")
+            if not raw_date or raw_val in (None, ""):
+                continue
+            try:
+                on = date.fromisoformat(str(raw_date)[:10])
+                close = Decimal(str(raw_val))
+            except (InvalidOperation, ValueError) as exc:
+                raise ProviderUnavailable(
+                    f"{import_key}: unparseable extraetf row {row!r}"
+                ) from exc
+            if close <= 0:
+                continue
+            observations.append(PriceObservation(on=on, close=close))
+        if not observations:
+            raise ProviderUnavailable(f"{import_key}: extraetf returned no positive prices.")
+        return observations
+
+    def fetch(
+        self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+    ) -> list[PriceObservation]:
+        if not instrument.isin:
+            raise ProviderUnavailable(
+                f"{instrument.import_key}: extraetf requires an ISIN (none on file)."
+            )
+        from portfolio_tracker.core.calendars import is_business_day
+
+        query = urllib.parse.urlencode(
+            {
+                "isin": instrument.isin,
+                "currency": instrument.currency,
+                "type": "price",
+            }
+        )
+        url = f"{self._URL}?{query}"
+        try:
+            text = self._fetch(url)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                raise RateLimited(
+                    f"{instrument.import_key}: extraetf returned HTTP 429 (rate limited)."
+                ) from exc
+            raise ProviderUnavailable(
+                f"{instrument.import_key}: extraetf returned HTTP {exc.code}."
+            ) from exc
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            reason = getattr(exc, "reason", str(exc))
+            raise ProviderUnavailable(
+                f"{instrument.import_key}: could not reach extraetf ({reason})."
+            ) from exc
+
+        parsed = self.parse(text, instrument.import_key, instrument.currency)
+        filtered = [
+            o
+            for o in parsed
+            if start <= o.on <= end and is_business_day(o.on, instrument.trading_calendar)
+        ]
+        if not filtered:
+            raise ProviderUnavailable(
+                f"{instrument.import_key}: extraetf returned no trading-day prices in "
+                f"[{start}, {end}]."
+            )
+        return _weekly_sample(filtered) if weekly else filtered
 
 
 class SyntheticProvider:

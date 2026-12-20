@@ -220,6 +220,8 @@ def _metrics_json(m: performance.Metrics) -> dict[str, Any]:
         "max_dd_3y": _num(m.max_dd_3y),
         "sharpe_1y": _num(m.sharpe_1y),
         "sharpe_3y": _num(m.sharpe_3y),
+        "is_stale": m.is_stale,
+        "last_price_date": m.last_price_date.isoformat() if m.last_price_date else None,
         "caveats": m.caveats,
     }
 

@@ -66,6 +66,11 @@ MIN_COVERAGE = 0.6
 #: Trading days in a year, matching `returns.TRADING_DAYS`.
 TRADING_DAYS_PER_YEAR = 252
 
+#: Maximum calendar days an instrument's last price may lag behind the latest
+#: market price in the database before its metrics are withheld as N/A.
+#: Seven calendar days covers a 5-day holiday stretch without hiding a broken feed.
+MAX_STALE_CALENDAR_DAYS = 7
+
 
 class PerformanceError(ValueError):
     """The instrument cannot be measured as asked."""
@@ -103,6 +108,8 @@ class Metrics:
     max_dd_3y: Decimal | None = None
     sharpe_1y: Decimal | None = None
     sharpe_3y: Decimal | None = None
+    is_stale: bool = False
+    last_price_date: date | None = None
 
     caveats: list[str] = field(default_factory=list)
 
@@ -349,6 +356,24 @@ def _compute_metrics(
     )
     if len(points) < 2:
         result.caveats.append("too little price history to measure anything")
+        return result
+
+    last_pt_date = points[-1].on
+    result.last_price_date = last_pt_date
+    latest_row = conn.execute(
+        "SELECT max(date) AS d FROM price WHERE date <= ?", (horizon.isoformat(),)
+    ).fetchone()
+    market_as_of = (
+        date.fromisoformat(str(latest_row["d"])) if latest_row and latest_row["d"] else horizon
+    )
+    stale_days = (market_as_of - last_pt_date).days
+    if stale_days > MAX_STALE_CALENDAR_DAYS:
+        result.is_stale = True
+        result.caveats.append(
+            f"Price feed is stale (last price {last_pt_date}, {stale_days} days behind "
+            f"{market_as_of}): returns and risk metrics are withheld as N/A rather than "
+            "carrying forward outdated prices."
+        )
         return result
 
     result.ret_1m = _return_over(points, horizon, WINDOWS["1m"])
