@@ -159,8 +159,12 @@ a:hover { text-decoration: underline; }
 .topbar nav a:hover { background: color-mix(in srgb, var(--fg) 7%, transparent); text-decoration: none; }
 .topbar nav a[aria-current="page"] { color: var(--fg); font-weight: 600; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
 
-.topbar-right { margin-left: auto; }
-.asof { color: var(--muted); font-size: .85rem; }
+.topbar-right { margin-left: auto; display: flex; align-items: center; gap: .6rem; }
+.asof { color: var(--muted); font-size: .82rem; padding: .2rem .55rem; border-radius: 999px; border: 1px solid transparent; }
+.asof.health-ok { color: var(--good); background: color-mix(in srgb, var(--good) 10%, transparent); border-color: color-mix(in srgb, var(--good) 30%, transparent); }
+.asof.health-yellow { color: #ca8a04; background: color-mix(in srgb, #ca8a04 12%, transparent); border-color: color-mix(in srgb, #ca8a04 35%, transparent); }
+.asof.health-orange { color: #ea580c; background: color-mix(in srgb, #ea580c 12%, transparent); border-color: color-mix(in srgb, #ea580c 35%, transparent); }
+.asof.health-red { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); border-color: color-mix(in srgb, var(--bad) 35%, transparent); font-weight: 600; }
 
 .view {
   max-width: var(--maxw);

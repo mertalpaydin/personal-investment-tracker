@@ -54,6 +54,13 @@ REFETCH_OVERLAP_DAYS = 15
 MATERIAL_DIFF_TOLERANCE = Decimal("0.005")
 
 
+#: Maximum relative price jump allowed when switching to a fallback provider
+#: within ``FALLBACK_JUMP_WINDOW_DAYS`` of the last stored price. Catches
+#: Yahoo currency mixups (EUR vs USD/GBP/GBp) and unadjusted splits before
+#: they corrupt the price table.
+FALLBACK_MAX_JUMP_RATIO = Decimal("0.20")
+FALLBACK_JUMP_WINDOW_DAYS = 14
+
 #: Ordered fallback chains when a primary provider fails with
 #: `ProviderUnavailable` or enters HTTP 429 cooldown.
 #: For European ETFs on onvista: try JustETF and ExtraETF (both ISIN-indexed,
@@ -61,6 +68,7 @@ MATERIAL_DIFF_TOLERANCE = Decimal("0.005")
 #: non-UCITS instruments).
 FALLBACK_PROVIDERS: dict[str, tuple[str, ...]] = {
     "onvista": ("justetf", "extraetf", "yfinance"),
+    "justetf": ("extraetf", "onvista", "yfinance"),
 }
 
 
@@ -106,7 +114,7 @@ def priced_instruments(
     rows = conn.execute(
         f"""
         SELECT i.id, i.import_key, i.currency, i.price_source,
-               i.price_symbol, i.trading_calendar, i.status, i.isin
+               i.price_symbol, i.trading_calendar, i.status, i.isin, i.asset_class
         FROM instrument i
         WHERE EXISTS (SELECT 1 FROM transaction_ t WHERE t.instrument_id = i.id){clause}
         ORDER BY
@@ -133,6 +141,7 @@ def priced_instruments(
             trading_calendar=r["trading_calendar"],
             status=str(r["status"] or "OWNED"),
             isin=r["isin"],
+            asset_class=str(r["asset_class"] or "ETF"),
         )
         for r in rows
     ]
@@ -188,6 +197,46 @@ def store(
         )
         written += cursor.rowcount
     return written
+
+
+def _fallback_jump_error(
+    conn: sqlite3.Connection,
+    instrument_id: int,
+    observations: list[PriceObservation],
+    *,
+    max_jump: Decimal = FALLBACK_MAX_JUMP_RATIO,
+    window_days: int = FALLBACK_JUMP_WINDOW_DAYS,
+) -> str | None:
+    """Reject a fallback batch whose boundary price jumps implausibly vs stored history."""
+    if not observations:
+        return None
+    row = conn.execute(
+        "SELECT date, close FROM price WHERE instrument_id = ? ORDER BY date DESC LIMIT 1",
+        (instrument_id,),
+    ).fetchone()
+    if not row or row["close"] is None:
+        return None
+    last_date = date.fromisoformat(str(row["date"]))
+    last_close = Decimal(str(row["close"]))
+    if last_close <= 0:
+        return None
+
+    # Compare the earliest observation strictly after last_date (or on last_date).
+    candidates = sorted(
+        (o for o in observations if o.on >= last_date and (o.on - last_date).days <= window_days),
+        key=lambda o: o.on,
+    )
+    if not candidates:
+        return None
+    first = candidates[0]
+    jump = abs(first.close - last_close) / last_close
+    if jump > max_jump:
+        pct = (jump * 100).quantize(Decimal("0.1"))
+        return (
+            f"price jump {pct}% ({last_close} on {last_date} -> {first.close} on {first.on}) "
+            f"exceeds {int(max_jump * 100)}% sanity limit"
+        )
+    return None
 
 
 def _has_material_diff(
@@ -502,7 +551,19 @@ def run_fetch(
         traded_from = first_trade_date(conn, instrument.instrument_id)
         window_start = start or window_for(conn, instrument, end=end, incremental=incremental)
         coverage_from = max(window_start, traded_from) if traded_from else window_start
-        provider = registry.get(instrument.price_source)
+        # Route UNIVERSE ETFs with an ISIN to JustETF first so Onvista only
+        # serves OWNED holdings and WATCH items (~35 calls/day instead of 800),
+        # and non-.DE universe ETFs avoid Yahoo GBp/currency/share-class bugs.
+        effective_source = instrument.price_source
+        if (
+            instrument.status == "UNIVERSE"
+            and instrument.asset_class == "ETF"
+            and instrument.price_source in ("onvista", "yfinance")
+            and instrument.isin
+            and "justetf" in registry
+        ):
+            effective_source = "justetf"
+        provider = registry.get(effective_source)
         error: str | None = None
         note: str | None = None
         used: str | None = None
@@ -571,6 +632,35 @@ def run_fetch(
                     cooldown_until.pop(provider.name, None)
                     added_any += store(conn, instrument, observations, provider.name)
                     used = provider.name
+                    if (
+                        provider.name == "justetf"
+                        and observations
+                        and max(o.on for o in observations) < end
+                        and "extraetf" in registry
+                    ):
+                        tail_fb = registry["extraetf"]
+                        tail_start = max(o.on for o in observations) + timedelta(days=1)
+                        try:
+                            _pace_provider(tail_fb.name, provider_calls, sleeper)
+                            tail_obs = _fetch_with_backoff(
+                                tail_fb,
+                                instrument,
+                                tail_start,
+                                end,
+                                weekly=weekly,
+                                sleeper=sleeper,
+                            )
+                        except (ProviderUnavailable, RateLimited):
+                            pass
+                        else:
+                            if (
+                                _fallback_jump_error(conn, instrument.instrument_id, tail_obs)
+                                is None
+                            ):
+                                tail_added = store(conn, instrument, tail_obs, tail_fb.name)
+                                added_any += tail_added
+                                if tail_added:
+                                    used = f"{used}+{tail_fb.name}"
                 except RateLimited as exc:
                     if has_fallback:
                         trips = cooldown_trips.get(provider.name, 0) + 1
@@ -638,6 +728,12 @@ def run_fetch(
                     else:
                         cooldown_trips[fallback.name] = 0
                         cooldown_until.pop(fallback.name, None)
+                        jump_err = _fallback_jump_error(
+                            conn, instrument.instrument_id, fallback_observations
+                        )
+                        if jump_err is not None:
+                            fb_errors.append(f"[{fallback.name} fallback rejected: {jump_err}]")
+                            continue
                         fallback_added = store(
                             conn, instrument, fallback_observations, fallback.name
                         )

@@ -63,6 +63,8 @@ class InstrumentRef:
     #: Used by providers that search a third-party catalogue (onvista) to
     #: match a security precisely; ``None`` for anything without one on file.
     isin: str | None = None
+    #: ETF / STOCK / FUND / CASH / CRYPTO / BOND / OTHER.
+    asset_class: str = "ETF"
 
 
 @runtime_checkable

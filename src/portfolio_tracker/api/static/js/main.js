@@ -9,7 +9,7 @@
 import { el } from "./dom.js";
 import * as router from "./router.js";
 import { destroyAll } from "./charts.js";
-import { refreshAlerts } from "./alerts.js";
+import { refreshAlerts } from "./alerts.js?v=2";
 import {
   ApiError,
   getSnapshotMeta,

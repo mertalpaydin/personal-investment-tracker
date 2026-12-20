@@ -854,8 +854,8 @@ def test_fallback_chain_uses_justetf_then_extraetf_tail_without_yfinance(
 ) -> None:
     """When onvista fails, JustETF recovers the bulk and ExtraETF fills any lagging tail."""
     db.execute(
-        "UPDATE instrument SET price_source = 'onvista', price_symbol = 'AAA.DE', "
-        "isin = 'IE00BKPSFC54' WHERE id = 1"
+        "UPDATE instrument SET status = 'OWNED', price_source = 'onvista', "
+        "price_symbol = 'AAA.DE', isin = 'IE00BKPSFC54' WHERE id = 1"
     )
     db.commit()
 
@@ -923,3 +923,90 @@ def test_fallback_chain_uses_justetf_then_extraetf_tail_without_yfinance(
     assert run.coverage[0].source == "justetf+extraetf"
     assert run.written == 2
     assert yf.calls == 0
+
+
+def test_fallback_jump_sanity_check_rejects_currency_mismatch(db: sqlite3.Connection) -> None:
+    """A fallback price jumping >20% from the last stored close is rejected."""
+    db.execute(
+        "UPDATE instrument SET status = 'OWNED', price_source = 'onvista', "
+        "price_symbol = 'AAA.DE', isin = 'IE00BKPSFC54' WHERE id = 1"
+    )
+    prices.store(db, ref(), [PriceObservation(date(2026, 8, 3), Decimal("10.00"))], "onvista")
+    db.commit()
+
+    class _DeadOnvista:
+        name = "onvista"
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            raise ProviderUnavailable("down")
+
+    class _CorruptedYFinance:
+        name = "yfinance"
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            # 79% jump (like a currency/split mismatch)
+            return [PriceObservation(date(2026, 8, 4), Decimal("17.90"))]
+
+    run = prices.run_fetch(
+        db,
+        end=date(2026, 8, 4),
+        start=date(2026, 8, 4),
+        providers={"onvista": _DeadOnvista(), "yfinance": _CorruptedYFinance()},
+        allow_manual_fallback=False,
+        sleeper=lambda _: None,
+    )
+    assert run.written == 0
+    assert run.coverage[0].error is not None
+    assert "sanity limit" in run.coverage[0].error
+
+
+def test_universe_etf_routes_to_justetf_while_owned_stays_on_onvista(
+    db: sqlite3.Connection,
+) -> None:
+    """UNIVERSE ETFs with ISIN use JustETF first; OWNED holdings stay on Onvista."""
+    db.execute(
+        "UPDATE instrument SET status = 'OWNED', price_source = 'onvista', "
+        "price_symbol = 'AAA.DE', isin = 'IE0000000001' WHERE id = 1"
+    )
+    db.execute(
+        "INSERT INTO instrument (import_key, name, asset_class, currency, "
+        "price_source, price_symbol, status, isin) VALUES "
+        "('UNI_ETF', 'Universe ETF', 'ETF', 'EUR', 'onvista', 'UNI.DE', 'UNIVERSE', 'IE0000000002')"
+    )
+    db.commit()
+
+    seen: dict[str, list[str]] = {"onvista": [], "justetf": []}
+
+    class _RecProvider:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def supports(self, instrument: InstrumentRef) -> bool:
+            return True
+
+        def fetch(
+            self, instrument: InstrumentRef, start: date, end: date, *, weekly: bool = False
+        ) -> list[PriceObservation]:
+            seen[self.name].append(instrument.import_key)
+            return [PriceObservation(date(2026, 8, 3), Decimal("10.0"))]
+
+    prices.run_fetch(
+        db,
+        end=date(2026, 8, 4),
+        start=date(2026, 8, 3),
+        providers={"onvista": _RecProvider("onvista"), "justetf": _RecProvider("justetf")},
+        allow_manual_fallback=False,
+        sleeper=lambda _: None,
+    )
+    assert seen["onvista"] == ["AAA"]
+    assert seen["justetf"] == ["UNI_ETF"]

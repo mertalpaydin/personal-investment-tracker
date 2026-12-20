@@ -45,9 +45,41 @@ export async function refreshAlerts() {
     // The oldest price behind an owned position, not the newest row: a cash
     // proxy is "priced" every day and would otherwise make stale ETFs look current.
     const pricedTo = h.priced_to || h.as_of;
-    if (pricedTo) {
-      const stamp = document.getElementById("asof");
-      if (stamp) stamp.textContent = `Priced to ${ago(pricedTo)}`;
+    const summary = h.stale_summary || { holdings: [], watchlist: [], other_count: 0 };
+    const staleH = summary.holdings || [];
+    const staleW = summary.watchlist || [];
+    const staleO = summary.other_count || 0;
+    const stamp = document.getElementById("asof");
+    if (stamp && pricedTo) {
+      stamp.classList.remove("health-ok", "health-yellow", "health-orange", "health-red");
+      if (staleH.length > 0) {
+        stamp.classList.add("health-red");
+        stamp.textContent = `${staleH.length} holding${staleH.length === 1 ? "" : "s"} stale`;
+        stamp.title = `Stale holdings: ${staleH.join(", ")}`;
+      } else if (staleW.length > 0) {
+        stamp.classList.add("health-orange");
+        stamp.textContent = `Priced to ${ago(pricedTo)} · ${staleW.length} watched stale`;
+        stamp.title = `Stale watchlist: ${staleW.join(", ")}`;
+      } else if (staleO > 0) {
+        stamp.classList.add("health-yellow");
+        stamp.textContent = `Priced to ${ago(pricedTo)} · ${staleO} universe stale`;
+        stamp.title = `${staleO} comparison universe ticker(s) have stale prices`;
+      } else {
+        stamp.classList.add("health-ok");
+        stamp.textContent = `Priced to ${ago(pricedTo)}`;
+        stamp.title = "All holdings, watchlist, and universe prices are current";
+      }
+    }
+
+    if (staleW.length > 0) {
+      items.push(
+        alert(
+          "warn",
+          `Stale watchlist price${staleW.length === 1 ? "" : "s"}: ${staleW.join(", ")}.`,
+          "View watchlist",
+          "#/watchlist",
+        ),
+      );
     }
 
     // The one that changes what every other figure means: money that funded a

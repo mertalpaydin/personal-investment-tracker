@@ -268,12 +268,35 @@ def health(
         """,
         (row["date"],),
     ).fetchone()
+    stale_cutoff = (date.fromisoformat(str(row["date"])) - timedelta(days=3)).isoformat()
+    stale_rows = conn.execute(
+        """
+        SELECT i.import_key, i.status, max(p.date) AS hi
+        FROM instrument i
+        LEFT JOIN price p ON p.instrument_id = i.id
+        WHERE i.status IN ('OWNED', 'WATCH', 'UNIVERSE')
+          AND i.is_cash_proxy = 0 AND i.price_source <> 'synthetic'
+        GROUP BY i.id
+        HAVING hi IS NULL OR hi < ?
+        ORDER BY i.import_key
+        """,
+        (stale_cutoff,),
+    ).fetchall()
+    stale_holdings = [str(r["import_key"]) for r in stale_rows if r["status"] == "OWNED"]
+    stale_watchlist = [str(r["import_key"]) for r in stale_rows if r["status"] == "WATCH"]
+    stale_other = [str(r["import_key"]) for r in stale_rows if r["status"] == "UNIVERSE"]
+
     return {
         "as_of": row["date"],
         "priced_to": (oldest["priced_to"] if oldest and oldest["priced_to"] else row["date"]),
         "schema_version": conn.execute("PRAGMA user_version").fetchone()[0],
         "completeness": row["completeness"],
         "data_quality": _data_quality(conn, person_id, row["date"]),
+        "stale_summary": {
+            "holdings": stale_holdings,
+            "watchlist": stale_watchlist,
+            "other_count": len(stale_other),
+        },
         "fx": fx_rows,
         "prices": prices,
     }
