@@ -36,7 +36,7 @@ jobs:
         env:
           FORCE_RUN: ${{ inputs.force || 'false' }}
         run: |
-          MARKET_DAY=$(python3 -c 'from datetime import datetime, timedelta; from zoneinfo import ZoneInfo; now = datetime.now(ZoneInfo("Europe/Berlin")); print((now.date() - timedelta(days=1) if (now.hour, now.minute) < (17, 35) else now.date()).isoformat())')
+          MARKET_DAY=$(PYTHONPATH=src python3 -c 'from portfolio_tracker.core.calendars import latest_closed_market_day; print(latest_closed_market_day().isoformat())')
           echo "market_day=$MARKET_DAY" >> "$GITHUB_OUTPUT"
           if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
             git fetch origin gh-pages:refs/remotes/origin/gh-pages

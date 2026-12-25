@@ -1010,3 +1010,50 @@ def test_universe_etf_routes_to_justetf_while_owned_stays_on_onvista(
     )
     assert seen["onvista"] == ["AAA"]
     assert seen["justetf"] == ["UNI_ETF"]
+
+
+def test_justetf_keeps_dec24_price_change_but_drops_flat_dec25_holiday() -> None:
+    """Dec 24 is a TARGET2 day where global/JustETF prices can move; Dec 25 is a true holiday."""
+    from portfolio_tracker.ingest.providers.market import JustETFProvider
+
+    payload = json.dumps(
+        {
+            "series": [
+                {"date": "2026-12-23", "value": {"raw": 40.19}},
+                {"date": "2026-12-24", "value": {"raw": 40.32}},  # Genuine move on TARGET2 day
+                {"date": "2026-12-25", "value": {"raw": 40.32}},  # True holiday (Christmas)
+            ]
+        }
+    )
+    provider = JustETFProvider(fetcher=lambda _url: payload)
+    obs = provider.fetch(
+        ref(
+            import_key="ISPA.DE",
+            price_source="justetf",
+            trading_calendar="XETRA",
+            isin="DE000A0F5UH1",
+        ),
+        date(2026, 12, 23),
+        date(2026, 12, 25),
+    )
+    assert [(o.on, o.close) for o in obs] == [
+        (date(2026, 12, 23), Decimal("40.19")),
+        (date(2026, 12, 24), Decimal("40.32")),
+    ]
+
+
+def test_latest_closed_market_day_skips_true_holidays_not_dec24() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from portfolio_tracker.core.calendars import latest_closed_market_day
+
+    berlin = ZoneInfo("Europe/Berlin")
+    # Dec 24 after 17:35 -> Dec 24 (partial trading day, TARGET2 open)
+    assert latest_closed_market_day(datetime(2026, 12, 24, 18, 0, tzinfo=berlin)) == date(
+        2026, 12, 24
+    )
+    # Dec 25 after 17:35 -> steps back to Dec 24 (Dec 25 is a true TARGET2 holiday)
+    assert latest_closed_market_day(datetime(2026, 12, 25, 18, 0, tzinfo=berlin)) == date(
+        2026, 12, 24
+    )

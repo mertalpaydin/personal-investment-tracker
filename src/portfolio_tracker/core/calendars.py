@@ -175,12 +175,21 @@ XETRA_CLOSE_CUTOFF = (17, 35)
 
 
 def latest_closed_market_day(now: datetime | None = None) -> date:
-    """Latest completed Xetra market day in Europe/Berlin (after 17:35 CET/CEST).
+    """Latest completed market day in Europe/Berlin (after 17:35 CET/CEST).
 
     Price fetches must never pull intraday/unclosed prices for today before
     Xetra closes at 17:30 local time (plus a 5-minute settlement buffer).
+    Steps back over weekends and true pan-European TARGET2 holidays (1 Jan,
+    Good Friday, Easter Monday, 1 May, 25 Dec, 26 Dec), while keeping
+    partial trading days like 24 Dec and 31 Dec where non-Xetra exchanges
+    and fund NAVs still update.
     """
     now_berlin = now.astimezone(BERLIN_TZ) if now is not None else datetime.now(BERLIN_TZ)
-    if (now_berlin.hour, now_berlin.minute) < XETRA_CLOSE_CUTOFF:
-        return now_berlin.date() - timedelta(days=1)
-    return now_berlin.date()
+    candidate = (
+        now_berlin.date() - timedelta(days=1)
+        if (now_berlin.hour, now_berlin.minute) < XETRA_CLOSE_CUTOFF
+        else now_berlin.date()
+    )
+    if not is_business_day(candidate, TARGET2):
+        return previous_business_day(candidate, TARGET2)
+    return candidate

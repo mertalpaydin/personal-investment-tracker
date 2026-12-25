@@ -31,8 +31,14 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from portfolio_tracker.api import overview  # noqa: E402
 from portfolio_tracker.core import returns  # noqa: E402
+from portfolio_tracker.core.calendars import TARGET2, is_business_day  # noqa: E402
 from portfolio_tracker.db.connection import DEFAULT_DB_PATH, connect  # noqa: E402
 from portfolio_tracker.money import ZERO  # noqa: E402
+
+#: Minimum share of active non-cash holdings that must have a fresh price
+#: observation on ``as_of`` before sending the daily summary email. Prevents
+#: sending misleading 0.00-movement emails on partial holidays or feed outages.
+MIN_FRESH_HOLDINGS_RATIO = 0.50
 
 
 @dataclass(frozen=True)
@@ -72,6 +78,8 @@ class DailySummary:
     stale_holdings: list[StaleTicker]
     stale_watchlist: list[StaleTicker]
     stale_other: list[StaleTicker]
+    fresh_holdings_count: int = 0
+    total_holdings_count: int = 0
 
 
 KNOWN_HOLDING_NAMES: dict[str, str] = {
@@ -275,6 +283,24 @@ def compute_summary(
             else:
                 stale_other.append(item)
 
+    # Fresh-price guardrail: how many active non-cash holdings have a real
+    # price observation on w_1d.end (not carried forward from a prior day)?
+    fresh_row = conn.execute(
+        """
+        SELECT
+            COUNT(DISTINCT pd.instrument_id) AS total_n,
+            COUNT(DISTINCT CASE WHEN pd.price_asof = ? THEN pd.instrument_id END) AS fresh_n
+        FROM position_daily pd
+        JOIN account a ON a.id = pd.account_id
+        JOIN instrument i ON i.id = pd.instrument_id
+        WHERE a.person_id = ? AND pd.date = ? AND CAST(pd.quantity AS REAL) > 0
+          AND i.is_cash_proxy = 0 AND i.price_source <> 'synthetic'
+        """,
+        (w_1d.end.isoformat(), person_id, w_1d.end.isoformat()),
+    ).fetchone()
+    total_holdings_count = int(fresh_row["total_n"]) if fresh_row else 0
+    fresh_holdings_count = int(fresh_row["fresh_n"]) if fresh_row else 0
+
     return DailySummary(
         as_of=w_1d.end,
         total_value_eur=float(closing_val),
@@ -288,6 +314,8 @@ def compute_summary(
         stale_holdings=stale_holdings,
         stale_watchlist=stale_watchlist,
         stale_other=stale_other,
+        fresh_holdings_count=fresh_holdings_count,
+        total_holdings_count=total_holdings_count,
     )
 
 
@@ -621,6 +649,21 @@ def send_email(s: DailySummary) -> None:
     print(f"Successfully sent daily portfolio summary email to {to_addr}!")
 
 
+def skip_reason(s: DailySummary) -> str | None:
+    """Return a human-readable reason to suppress sending the email, or None."""
+    if not is_business_day(s.as_of, TARGET2):
+        return f"{s.as_of.isoformat()} is a TARGET2 market holiday / weekend."
+    if s.total_holdings_count > 0:
+        ratio = s.fresh_holdings_count / s.total_holdings_count
+        if ratio < MIN_FRESH_HOLDINGS_RATIO:
+            return (
+                f"only {s.fresh_holdings_count}/{s.total_holdings_count} active holdings "
+                f"({ratio:.0%}) received a fresh price on {s.as_of.isoformat()} "
+                f"(below {MIN_FRESH_HOLDINGS_RATIO:.0%} threshold)."
+            )
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Send daily portfolio summary email.")
     parser.add_argument(
@@ -633,6 +676,11 @@ def main() -> None:
         "--dry-run",
         action="store_true",
         help="Print email body without sending",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Send email even if the holiday or fresh-price guardrail triggers",
     )
     parser.add_argument(
         "--url",
@@ -648,11 +696,23 @@ def main() -> None:
 
     conn = connect(args.db)
     summary = compute_summary(conn, dashboard_url=args.url)
+    reason = skip_reason(summary)
 
     if args.dry_run:
+        if reason:
+            print(f"GUARDRAIL WOULD SKIP EMAIL: {reason}")
+        else:
+            print(
+                f"GUARDRAIL OK: {summary.fresh_holdings_count}/{summary.total_holdings_count} "
+                f"holdings fresh on {summary.as_of.isoformat()}."
+            )
         print("\n=== PLAIN TEXT PREVIEW ===")
         print(build_text_email(summary))
         print(f"\n=== HTML PREVIEW (sample length: {len(build_html_email(summary))} bytes) ===")
+        return
+
+    if reason and not args.force:
+        print(f"Skipping daily email: {reason}")
         return
 
     send_email(summary)
