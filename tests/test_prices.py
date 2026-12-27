@@ -1012,48 +1012,50 @@ def test_universe_etf_routes_to_justetf_while_owned_stays_on_onvista(
     assert seen["justetf"] == ["UNI_ETF"]
 
 
-def test_justetf_keeps_dec24_price_change_but_drops_flat_dec25_holiday() -> None:
-    """Dec 24 is a TARGET2 day where global/JustETF prices can move; Dec 25 is a true holiday."""
+def test_justetf_drops_xetra_holidays_including_dec24_and_dec25() -> None:
+    """Xetra is closed on 24 Dec and 25 Dec; thin-liquidity holiday quotes are dropped."""
     from portfolio_tracker.ingest.providers.market import JustETFProvider
 
     payload = json.dumps(
         {
             "series": [
-                {"date": "2026-12-23", "value": {"raw": 40.19}},
-                {"date": "2026-12-24", "value": {"raw": 40.32}},  # Genuine move on TARGET2 day
-                {"date": "2026-12-25", "value": {"raw": 40.32}},  # True holiday (Christmas)
+                {"date": "2026-12-23", "value": {"raw": 13.91}},
+                {"date": "2026-12-24", "value": {"raw": 14.43}},  # Xetra closed (thin spike)
+                {"date": "2026-12-25", "value": {"raw": 14.43}},  # Christmas Day
             ]
         }
     )
     provider = JustETFProvider(fetcher=lambda _url: payload)
     obs = provider.fetch(
         ref(
-            import_key="ISPA.DE",
+            import_key="WMMS.DE",
             price_source="justetf",
             trading_calendar="XETRA",
-            isin="DE000A0F5UH1",
+            isin="IE000AZV0AS3",
         ),
         date(2026, 12, 23),
         date(2026, 12, 25),
     )
     assert [(o.on, o.close) for o in obs] == [
-        (date(2026, 12, 23), Decimal("40.19")),
-        (date(2026, 12, 24), Decimal("40.32")),
+        (date(2026, 12, 23), Decimal("13.91")),
     ]
 
 
-def test_latest_closed_market_day_skips_true_holidays_not_dec24() -> None:
+def test_latest_closed_market_day_skips_xetra_holidays_including_dec24_and_dec31() -> None:
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
     from portfolio_tracker.core.calendars import latest_closed_market_day
 
     berlin = ZoneInfo("Europe/Berlin")
-    # Dec 24 after 17:35 -> Dec 24 (partial trading day, TARGET2 open)
+    # Dec 24 & Dec 25 -> both step back to Dec 23 (last real Xetra close)
     assert latest_closed_market_day(datetime(2026, 12, 24, 18, 0, tzinfo=berlin)) == date(
-        2026, 12, 24
+        2026, 12, 23
     )
-    # Dec 25 after 17:35 -> steps back to Dec 24 (Dec 25 is a true TARGET2 holiday)
     assert latest_closed_market_day(datetime(2026, 12, 25, 18, 0, tzinfo=berlin)) == date(
-        2026, 12, 24
+        2026, 12, 23
+    )
+    # Dec 31 -> steps back to Dec 30
+    assert latest_closed_market_day(datetime(2026, 12, 31, 18, 0, tzinfo=berlin)) == date(
+        2026, 12, 30
     )

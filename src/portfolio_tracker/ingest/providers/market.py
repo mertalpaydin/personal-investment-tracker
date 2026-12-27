@@ -957,23 +957,14 @@ class JustETFProvider:
                 f"{instrument.import_key}: could not reach justetf ({reason})."
             ) from exc
 
-        from portfolio_tracker.core.calendars import TARGET2, is_business_day
+        from portfolio_tracker.core.calendars import is_business_day
 
         parsed = self.parse(text, instrument.import_key)
-        filtered: list[PriceObservation] = []
-        prev_close: Decimal | None = None
-        for obs in sorted(parsed, key=lambda o: o.on):
-            if obs.on > end:
-                continue
-            is_target2 = is_business_day(obs.on, TARGET2)
-            is_local = is_business_day(obs.on, instrument.trading_calendar)
-            # Keep normal local trading days; on partial-holiday TARGET2 days
-            # (e.g. 24 Dec / 31 Dec when Xetra is closed but Euronext/US/NAV
-            # moved), keep the observation only if the price actually changed.
-            keep = is_local or (is_target2 and prev_close is not None and obs.close != prev_close)
-            prev_close = obs.close
-            if obs.on >= start and keep:
-                filtered.append(obs)
+        filtered = [
+            o
+            for o in parsed
+            if start <= o.on <= end and is_business_day(o.on, instrument.trading_calendar)
+        ]
         if not filtered:
             raise ProviderUnavailable(
                 f"{instrument.import_key}: justetf returned no trading-day prices in "
@@ -1089,20 +1080,14 @@ class ExtraETFProvider:
                 f"{instrument.import_key}: could not reach extraetf ({reason})."
             ) from exc
 
-        from portfolio_tracker.core.calendars import TARGET2, is_business_day
+        from portfolio_tracker.core.calendars import is_business_day
 
         parsed = self.parse(text, instrument.import_key, instrument.currency)
-        filtered: list[PriceObservation] = []
-        prev_close: Decimal | None = None
-        for obs in sorted(parsed, key=lambda o: o.on):
-            if obs.on > end:
-                continue
-            is_target2 = is_business_day(obs.on, TARGET2)
-            is_local = is_business_day(obs.on, instrument.trading_calendar)
-            keep = is_local or (is_target2 and prev_close is not None and obs.close != prev_close)
-            prev_close = obs.close
-            if obs.on >= start and keep:
-                filtered.append(obs)
+        filtered = [
+            o
+            for o in parsed
+            if start <= o.on <= end and is_business_day(o.on, instrument.trading_calendar)
+        ]
         if not filtered:
             raise ProviderUnavailable(
                 f"{instrument.import_key}: extraetf returned no trading-day prices in "

@@ -31,7 +31,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from portfolio_tracker.api import overview  # noqa: E402
 from portfolio_tracker.core import returns  # noqa: E402
-from portfolio_tracker.core.calendars import TARGET2, is_business_day  # noqa: E402
+from portfolio_tracker.core.calendars import XETRA, is_business_day  # noqa: E402
 from portfolio_tracker.db.connection import DEFAULT_DB_PATH, connect  # noqa: E402
 from portfolio_tracker.money import ZERO  # noqa: E402
 
@@ -651,8 +651,8 @@ def send_email(s: DailySummary) -> None:
 
 def skip_reason(s: DailySummary) -> str | None:
     """Return a human-readable reason to suppress sending the email, or None."""
-    if not is_business_day(s.as_of, TARGET2):
-        return f"{s.as_of.isoformat()} is a TARGET2 market holiday / weekend."
+    if not is_business_day(s.as_of, XETRA):
+        return f"{s.as_of.isoformat()} is a Xetra market holiday / weekend."
     if s.total_holdings_count > 0:
         ratio = s.fresh_holdings_count / s.total_holdings_count
         if ratio < MIN_FRESH_HOLDINGS_RATIO:
