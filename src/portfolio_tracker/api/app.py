@@ -268,7 +268,14 @@ def health(
         """,
         (row["date"],),
     ).fetchone()
-    stale_cutoff = (date.fromisoformat(str(row["date"])) - timedelta(days=3)).isoformat()
+    from portfolio_tracker.core.calendars import XETRA, previous_business_day
+
+    as_of_date = date.fromisoformat(str(row["date"]))
+    # Flag tickers more than 2 Xetra trading days behind `as_of_date` so long
+    # holiday weekends do not trigger false staleness alerts.
+    stale_cutoff = previous_business_day(
+        previous_business_day(as_of_date, XETRA), XETRA
+    ).isoformat()
     stale_rows = conn.execute(
         """
         SELECT i.import_key, i.status, max(p.date) AS hi

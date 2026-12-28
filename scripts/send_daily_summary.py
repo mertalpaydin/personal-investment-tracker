@@ -31,7 +31,11 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from portfolio_tracker.api import overview  # noqa: E402
 from portfolio_tracker.core import returns  # noqa: E402
-from portfolio_tracker.core.calendars import XETRA, is_business_day  # noqa: E402
+from portfolio_tracker.core.calendars import (  # noqa: E402
+    XETRA,
+    business_days_between,
+    is_business_day,
+)
 from portfolio_tracker.db.connection import DEFAULT_DB_PATH, connect  # noqa: E402
 from portfolio_tracker.money import ZERO  # noqa: E402
 
@@ -240,7 +244,7 @@ def compute_summary(
     winners.sort(key=lambda x: -(x.gain_eur or 0.0))
     losers.sort(key=lambda x: x.gain_eur or 0.0)
 
-    # Stale price audit (> 3 calendar days behind valuation date)
+    # Stale price audit (> 2 Xetra trading days behind valuation date)
     held_ids = {
         int(r[0])
         for r in conn.execute(
@@ -261,7 +265,9 @@ def compute_summary(
         SELECT i.id, i.import_key, i.status, MAX(p.date) AS last_date
         FROM instrument i
         LEFT JOIN price p ON p.instrument_id = i.id AND p.date <= ?
-        WHERE i.is_cash_proxy = 0 AND i.asset_class IN ('ETF', 'STOCK', 'FUND')
+        WHERE i.is_cash_proxy = 0
+          AND i.status IN ('OWNED', 'WATCH', 'UNIVERSE')
+          AND i.asset_class IN ('ETF', 'STOCK', 'FUND')
         GROUP BY i.id
         ORDER BY i.import_key
         """,
@@ -269,12 +275,14 @@ def compute_summary(
     ).fetchall()
     for r in stale_rows:
         ld_str = str(r["last_date"]) if r["last_date"] else None
-        days_behind = (w_1d.end - date.fromisoformat(ld_str)).days if ld_str else None
-        if days_behind is None or days_behind > 3:
+        trading_days_behind = (
+            business_days_between(date.fromisoformat(ld_str), w_1d.end, XETRA) if ld_str else None
+        )
+        if trading_days_behind is None or trading_days_behind > 2:
             item = StaleTicker(
                 import_key=str(r["import_key"]),
                 last_date=ld_str,
-                days_behind=days_behind,
+                days_behind=trading_days_behind,
             )
             if int(r["id"]) in held_ids:
                 stale_holdings.append(item)
